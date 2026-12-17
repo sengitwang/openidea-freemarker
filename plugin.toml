@@ -1,0 +1,29 @@
+id = "sengitwang.freemarker"
+name = "FreeMarker"
+version = "0.1.0"
+description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins and common expressions, hover documentation, Go to Declaration for macros and variables, same-document occurrence highlighting, and Prettier-style formatting (prettier-plugin-freemarker compatible: 80-column line breaking, multiline macro joining, FTL/HTML/JSON nesting indentation; whole file or selection)."
+authors = ["sengitwang"]
+license = "MIT"
+homepage = "https://github.com/sengitwang/openidea-freemarker"
+change-notes = "0.1.0: First release — file type, syntax highlighting, structure view, folding, completion, hover docs, Go to Declaration, document highlights and Prettier-style formatting."
+categories = ["languages"]
+icon = "icon.svg"
+engines.openidea = "^1.14"
+wasm = "dist/plugin.wasm"
+activation = ["on-language:freemarker"]
+
+[capabilities]
+required = []
+optional = []
+
+[[contributes.providers]]
+kinds = ["completion", "hover", "definition", "document-highlights", "formatting"]
+languages = ["freemarker"]
+
+[[contributes.languages]]
+path = "languages/freemarker.toml"
+
+[[contributes.fileIcons]]
+id = "freemarker"
+patterns = ["*.ftl", "*.ftlh", "*.ftl.html"]
+icon = "icon.svg"

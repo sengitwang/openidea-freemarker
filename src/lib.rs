@@ -1,0 +1,1620 @@
+//! FreeMarker template support for OpenIDEA.
+//!
+//! File detection, block comments and indentation come from
+//! `languages/freemarker.toml`. This component exports a hand-written lexer as
+//! the `syntax-provider` (flat highlight tokens, structure symbols and folds),
+//! a completion/definition provider, hover documentation for directives and
+//! built-ins, and document-highlights for same-document occurrences. None of
+//! these need a language server. Offsets are UTF-8 byte offsets, as required
+//! by the plugin API.
+
+use std::ops::Range;
+
+use openidea_plugin::hover::{Hover, HoverProvider};
+use openidea_plugin::language_features::{FormatOptions, Highlight as DocHighlight, LanguageFeatures};
+use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::syntax::{Fold, FoldKind, Highlight, Symbol, SymbolKind, SyntaxProvider, Token};
+use openidea_plugin::text::{offset, position};
+use openidea_plugin::{Error, Invocation, Location, Plugin, Position, Range as EditorRange, TextEdit};
+
+const MAX_SYNTAX_BYTES: usize = 256 << 10;
+const MAX_SYNTAX_TOKENS: usize = 16_384;
+
+/// FreeMarker directives (keywords after `<#` / `</#`).
+const DIRECTIVES: &[&str] = &[
+    "if", "else", "elseif", "list", "macro", "function", "assign", "global", "local", "include",
+    "import", "namespace", "nested", "return", "break", "continue", "compress", "attempt",
+    "recover", "switch", "case", "default", "setting", "outputFormat", "ftl", "stop", "flush",
+    "endif", "endlist", "endmacro", "endfunction", "endcompress", "endattempt", "endswitch",
+];
+
+/// Built-ins used after `?`.
+const BUILTINS: &[&str] = &[
+    "size", "length", "upper_case", "lower_case", "capitalize", "trim", "default", "exists",
+    "has_content", "is_string", "is_number", "is_date", "is_boolean", "is_sequence",
+    "is_hash", "is_method", "is_macro", "is_node", "is_null", "date", "datetime", "time",
+    "string", "number", "boolean", "c", "html", "xml", "url", "json_string", "keys", "values",
+    "first", "last", "join", "sort", "reverse", "seq_contains", "seq_index_of", "chunk",
+    "round", "floor", "ceil", "abs", "int", "index_of", "substring", "split", "replace",
+    "matches", "starts_with", "ends_with", "contains", "word_wrap", "eval", "interpret",
+];
+
+const KEYWORDS: &[&str] = &["true", "false", "null", "in", "as", "and", "or", "not", "gt", "lt", "gte", "lte", "eq", "ne"];
+
+const SNIPPETS: &[(&str, &str)] = &[
+    ("if", "<#if ${1:condition}>\n    $0\n</#if>"),
+    ("else", "<#if ${1:condition}>\n    $0\n<#else>\n    \n</#if>"),
+    ("list", "<#list ${1:items} as ${2:item}>\n    $0\n</#list>"),
+    ("macro", "<#macro ${1:name}${2:(args)}>\n    $0\n</#macro>"),
+    ("function", "<#function ${1:name}${2:(args)}>\n    $0\n<#return ${3:value}>\n</#function>"),
+    ("assign", "<#assign ${1:name} = ${2:value}>"),
+    ("include", "<#include \"${1:template.ftl}\">"),
+    ("import", "<#import \"${1:lib.ftl}\" as ${2:ns}>"),
+    ("comment", "<#-- $0 -->"),
+    ("interp", "${${1:expression}}"),
+];
+
+#[derive(Default)]
+pub struct FreeMarker;
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+struct TokenBuilder<'a> {
+    text: &'a str,
+    out: Vec<Token>,
+}
+
+impl<'a> TokenBuilder<'a> {
+    fn push(&mut self, range: Range<usize>, kind: Highlight) {
+        if range.start < range.end && range.end <= self.text.len() {
+            self.out.push(Token { range, kind });
+        }
+    }
+}
+
+/// A parsed FreeMarker tag, used for structure view and folding.
+#[derive(Clone)]
+struct Tag {
+    name: String,
+    range: Range<usize>,
+    argument: Option<Range<usize>>,
+    closing: bool,
+}
+
+/// Scan directive tags and comments, returning tags and comment ranges.
+fn scan_tags(text: &str) -> (Vec<Tag>, Vec<Range<usize>>) {
+    let b = text.as_bytes();
+    let mut tags = Vec::new();
+    let mut comments = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        // Only ASCII marker bytes can begin a tag/comment; never slice at a
+        // byte inside a multi-byte UTF-8 character (would panic).
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if text[i..].starts_with("<#--") {
+            let s = i;
+            let end = text[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(b.len());
+            comments.push(s..end);
+            i = end;
+            continue;
+        }
+        let (open_len, closer) = if text[i..].starts_with("</#") {
+            (3, ">")
+        } else if text[i..].starts_with("<#") {
+            (2, ">")
+        } else {
+            (0, "")
+        };
+        if open_len == 0 {
+            i += 1;
+            continue;
+        }
+        let body_start = i + open_len;
+        let body_end = text[body_start..].find(closer).map(|p| body_start + p).unwrap_or(b.len());
+        let mut j = body_start;
+        while j < body_end && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let name_start = j;
+        while j < body_end && is_ident(b[j]) {
+            j += 1;
+        }
+        if j > name_start {
+            let raw_name = text[name_start..j].to_string();
+            // FreeMarker closes with `</#name>`; some templates also use
+            // `<#endname>`. Normalise both to the bare tag name.
+            let (name, closing) = if open_len == 3 {
+                (raw_name, true)
+            } else if let Some(stripped) = raw_name.strip_prefix("end") {
+                (stripped.to_string(), true)
+            } else {
+                (raw_name, false)
+            };
+            let mut k = j;
+            while k < body_end && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let argument = if k < body_end {
+                Some(k..body_end)
+            } else {
+                None
+            };
+            tags.push(Tag {
+                name,
+                range: i..(body_end + 1).min(b.len()),
+                argument,
+                closing,
+            });
+        }
+        i = (body_end + 1).min(b.len());
+    }
+    (tags, comments)
+}
+
+/// Lex a whole document into flat highlight tokens.
+fn lex(text: &str) -> Vec<Token> {
+    let b = text.as_bytes();
+    let mut out = TokenBuilder { text, out: Vec::new() };
+    let mut i = 0;
+    while i < b.len() {
+        // Markers are ASCII bytes, so slicing `text[i..]` is only done at a
+        // char boundary; arbitrary bytes (multi-byte UTF-8) just advance.
+        let c = b[i];
+        let (open_len, closer, directive) = if c == b'<' {
+            if text[i..].starts_with("<#--") {
+                let end = text[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(b.len());
+                out.push(i..end, Highlight::Comment);
+                i = end;
+                continue;
+            }
+            if text[i..].starts_with("</#") {
+                (3, ">", true)
+            } else if text[i..].starts_with("<#") {
+                (2, ">", true)
+            } else {
+                (0, "", false)
+            }
+        } else if c == b'$' && text[i..].starts_with("${") {
+            (2, "}", false)
+        } else if c == b'#' && text[i..].starts_with("#{") {
+            (2, "}", false)
+        } else {
+            (0, "", false)
+        };
+        if open_len == 0 {
+            i += 1;
+            continue;
+        }
+        let body_start = i + open_len;
+        let body_end = text[body_start..].find(closer).map(|p| body_start + p).unwrap_or(b.len());
+        out.push(i..body_start, Highlight::Tag);
+        lex_expr(text, body_start, body_end, &mut out, directive);
+        if body_end < b.len() {
+            out.push(body_end..(body_end + closer.len()).min(b.len()), Highlight::Tag);
+        }
+        i = (body_end + closer.len()).min(b.len());
+    }
+    out.out
+}
+
+fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuilder, directive: bool) {
+    let b = text.as_bytes();
+    let mut i = start;
+    let mut first_word = true;
+    while i < end {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            let quote = c;
+            let s = i;
+            i += 1;
+            while i < end {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(end);
+                    continue;
+                }
+                if b[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(s..i.min(end), Highlight::String);
+            first_word = false;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let s = i;
+            while i < end && (b[i].is_ascii_digit() || b[i] == b'.') {
+                i += 1;
+            }
+            out.push(s..i, Highlight::Number);
+            first_word = false;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i;
+            while i < end && is_ident(b[i]) {
+                i += 1;
+            }
+            let word = &text[s..i];
+            let kind = if directive && first_word {
+                Highlight::Keyword
+            } else if DIRECTIVES.contains(&word) || KEYWORDS.contains(&word) {
+                Highlight::Keyword
+            } else {
+                Highlight::Variable
+            };
+            out.push(s..i, kind);
+            first_word = false;
+            continue;
+        }
+        if c == b'?' {
+            let s = i;
+            i += 1;
+            while i < end && (is_ident(b[i]) || b[i] == b'?') {
+                i += 1;
+            }
+            if i > s + 1 {
+                out.push(s..i, Highlight::FunctionCall);
+            } else {
+                out.push(s..i, Highlight::Operator);
+            }
+            first_word = false;
+            continue;
+        }
+        if b"()[]{}.,;:".contains(&c) {
+            out.push(i..i + 1, Highlight::Punctuation);
+            i += 1;
+            continue;
+        }
+        if b"=!<>+-*/%|&".contains(&c) {
+            let s = i;
+            i += 1;
+            while i < end && b"=!<>+-*/%|&".contains(&b[i]) {
+                i += 1;
+            }
+            out.push(s..i, Highlight::Operator);
+            first_word = false;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn structure(text: &str) -> (Vec<Symbol>, Vec<Fold>) {
+    if text.len() > MAX_SYNTAX_BYTES {
+        return (Vec::new(), Vec::new());
+    }
+    let (tags, comments) = scan_tags(text);
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_at = |at: usize| (line_starts.partition_point(|start| *start <= at) - 1) as u32;
+
+    let mut symbols: Vec<Symbol> = Vec::new();
+    let mut folds: Vec<Fold> = Vec::new();
+    let mut open: Vec<(String, usize, Option<usize>)> = Vec::new();
+
+    for tag in &tags {
+        if tag.closing {
+            if let Some(at) = open.iter().rposition(|(n, _, _)| *n == tag.name) {
+                let (_, start, symbol) = open[at];
+                open.truncate(at);
+                let (start_line, end_line) = (line_at(start), line_at(tag.range.start));
+                if end_line > start_line {
+                    folds.push(Fold { start_line, end_line, kind: FoldKind::Region });
+                }
+                if let Some(symbol) = symbol {
+                    symbols[symbol].range.end = tag.range.end;
+                }
+            }
+            continue;
+        }
+
+        let kind = match tag.name.as_str() {
+            "macro" | "function" => Some(SymbolKind::Function),
+            "assign" | "global" | "local" => Some(SymbolKind::Field),
+            "include" | "import" | "namespace" => Some(SymbolKind::Module),
+            _ => None,
+        };
+        let symbol = kind.zip(tag.argument.clone()).and_then(|(kind, arg)| {
+            let raw = &text[arg.clone()];
+            let lead = raw.len() - raw.trim_start().len();
+            let name_part = raw.trim_start();
+            let token_len = name_part.find(char::is_whitespace).unwrap_or(name_part.len());
+            if token_len == 0 {
+                return None;
+            }
+            let name_range = (arg.start + lead)..(arg.start + lead + token_len);
+            let parent = open.iter().rev().find_map(|(_, _, s)| *s);
+            symbols.push(Symbol {
+                name: text[name_range.clone()].to_owned(),
+                detail: None,
+                kind,
+                range: tag.range.clone(),
+                name_range,
+                parent,
+            });
+            Some(symbols.len() - 1)
+        });
+        if !tag.closing && !tag.name.starts_with("end") {
+            open.push((tag.name.clone(), tag.range.start, symbol));
+        }
+    }
+
+    for range in comments {
+        let (start_line, end_line) = (line_at(range.start), line_at(range.end));
+        if end_line > start_line {
+            folds.push(Fold { start_line, end_line, kind: FoldKind::Comment });
+        }
+    }
+
+    (symbols, folds)
+}
+
+impl SyntaxProvider for FreeMarker {
+    fn highlights(&mut self, _language: &str, text: &str) -> Vec<Token> {
+        if text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        let mut tokens = lex(text);
+        tokens.truncate(MAX_SYNTAX_TOKENS);
+        tokens
+    }
+
+    fn outline(&mut self, _language: &str, text: &str) -> Vec<Symbol> {
+        structure(text).0
+    }
+
+    fn folding(&mut self, _language: &str, text: &str) -> Vec<Fold> {
+        structure(text).1
+    }
+}
+
+impl Plugin for FreeMarker {
+    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        Err(Error::NotFound(format!("unknown command {id}")))
+    }
+}
+
+#[derive(PartialEq)]
+enum Slot {
+    Directive,
+    Builtin,
+    Plain,
+    None,
+}
+
+fn slot_at(text: &str, start: usize) -> Slot {
+    let before = &text[..start];
+
+    if let Some(q) = before.rfind('?') {
+        let tail = &text[q + 1..start];
+        if tail.bytes().all(is_ident) {
+            return Slot::Builtin;
+        }
+    }
+
+    let last_directive = before.rfind("<#");
+    let last_close = before.rfind('>');
+    if let Some(at) = last_directive {
+        if last_close.is_none_or(|c| c < at) {
+            let tail = &text[at + 2..start];
+            let tail = tail.strip_prefix('/').unwrap_or(tail);
+            if tail.bytes().all(is_ident) {
+                return Slot::Directive;
+            }
+        }
+    }
+
+    if text[start..].bytes().take_while(|&c| c == b'}').count() > 0 && before.contains("${") {
+        return Slot::Plain;
+    }
+    Slot::None
+}
+
+fn completion_items(text: &str, offset_at: usize, with_snippets: bool) -> Vec<CompletionItem> {
+    if text.len() > 128 << 10 || offset_at > text.len() {
+        return Vec::new();
+    }
+    let b = text.as_bytes();
+    let start = (0..offset_at).rev().take_while(|&i| is_ident(b[i])).last().unwrap_or(offset_at);
+    let end = (offset_at..text.len()).take_while(|&i| is_ident(b[i])).last().map_or(offset_at, |i| i + 1);
+    let replace = EditorRange::new(position(text, start), position(text, end));
+
+    let slot = slot_at(text, start);
+    if slot == Slot::None {
+        return Vec::new();
+    }
+    if !with_snippets {
+        return Vec::new();
+    }
+
+    let mut items = Vec::new();
+    match slot {
+        Slot::Directive => {
+            for name in DIRECTIVES {
+                let mut item = CompletionItem::new(*name, CompletionKind::Keyword);
+                item.replace = Some(replace);
+                items.push(item);
+            }
+            for (label, body) in SNIPPETS {
+                let mut item = CompletionItem::new(*label, CompletionKind::Snippet);
+                item.snippet = true;
+                item.insert_text = (*body).to_string();
+                item.replace = Some(replace);
+                items.push(item);
+            }
+        }
+        Slot::Builtin => {
+            for name in BUILTINS {
+                let mut item = CompletionItem::new(*name, CompletionKind::Function);
+                item.replace = Some(replace);
+                items.push(item);
+            }
+        }
+        Slot::Plain => {
+            for word in KEYWORDS {
+                let mut item = CompletionItem::new(*word, CompletionKind::Keyword);
+                item.replace = Some(replace);
+                items.push(item);
+            }
+        }
+        Slot::None => {}
+    }
+    items
+}
+
+impl Providers for FreeMarker {
+    fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if doc.language != "freemarker" {
+            return Vec::new();
+        }
+        let Some(offset_at) = offset(&doc.text, at) else {
+            return Vec::new();
+        };
+        completion_items(&doc.text, offset_at, true)
+    }
+
+    /// Go to Declaration (Ctrl+B): jump from a name to its `<#macro>`,
+    /// `<#function>`, `<#assign>`, `<#global>` or `<#local>` declaration in
+    /// the same document. Built-ins (`?name`) and directives have no target.
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
+            return Vec::new();
+        }
+        let Some(offset_at) = offset(&doc.text, at) else {
+            return Vec::new();
+        };
+        let Some((start, end)) = word_at(&doc.text, offset_at) else {
+            return Vec::new();
+        };
+        let before = &doc.text[..start];
+        if before.ends_with('?') || before.ends_with("<#") || before.ends_with("</#") {
+            return Vec::new();
+        }
+        let name = &doc.text[start..end];
+        let Some((header_start, header_end)) = find_decl_header(&doc.text, name) else {
+            return Vec::new();
+        };
+        vec![Location {
+            path: doc.path.clone(),
+            range: EditorRange::new(position(&doc.text, header_start), position(&doc.text, header_end)),
+        }]
+    }
+}
+
+impl HoverProvider for FreeMarker {
+    fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
+            return None;
+        }
+        let offset_at = offset(&doc.text, at)?;
+        let (start, end) = word_at(&doc.text, offset_at)?;
+        let word = &doc.text[start..end];
+        let before = &doc.text[..start];
+        let range = EditorRange::new(position(&doc.text, start), position(&doc.text, end));
+        if before.ends_with('?') {
+            return builtin_doc(word).map(|md| Hover::new(md).range(range));
+        }
+        if before.ends_with("<#") || before.ends_with("</#") {
+            return directive_doc(word).map(|md| Hover::new(md).range(range));
+        }
+        if before.ends_with("<@") {
+            let (header_start, header_end) = find_decl_header(&doc.text, word)?;
+            let header = doc.text[header_start..header_end].trim();
+            let md = format!("**FreeMarker 自定义指令** `<@{word}>`\n\n```ftl\n{header}\n```");
+            return Some(Hover::new(md).range(range));
+        }
+        None
+    }
+}
+
+impl LanguageFeatures for FreeMarker {
+    /// Highlight every whole-word occurrence of the identifier at the caret
+    /// in the same document (Ctrl+Shift+F7), like an LSP's documentHighlights.
+    fn document_highlights(&mut self, doc: &Document, at: Position) -> Vec<DocHighlight> {
+        if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
+            return Vec::new();
+        }
+        let Some(offset_at) = offset(&doc.text, at) else {
+            return Vec::new();
+        };
+        let Some((start, end)) = word_at(&doc.text, offset_at) else {
+            return Vec::new();
+        };
+        let word = &doc.text[start..end];
+        if word.len() < 2 {
+            return Vec::new();
+        }
+        let bytes = doc.text.as_bytes();
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(pos) = doc.text[from..].find(word) {
+            let s = from + pos;
+            let e = s + word.len();
+            let left_ok = s == 0 || !is_ident(bytes[s - 1]);
+            let right_ok = e >= bytes.len() || !is_ident(bytes[e]);
+            if left_ok && right_ok {
+                out.push(DocHighlight {
+                    range: EditorRange::new(position(&doc.text, s), position(&doc.text, e)),
+                    kind: "text".into(),
+                });
+                if out.len() >= 1000 {
+                    break;
+                }
+            }
+            from = e;
+        }
+        out
+    }
+
+    /// Re-indent lines by block-directive nesting: whole document or the
+    /// selected lines. Selected in Settings › Editor › Code Style › Formatter ›
+    /// Plugin Formatters (freemarker → FreeMarker), Reformat Code and
+    /// format-on-save use this instead of a language server.
+    fn format(
+        &mut self,
+        doc: &Document,
+        range: Option<EditorRange>,
+        options: FormatOptions,
+    ) -> Result<Vec<TextEdit>, Error> {
+        if doc.language != "freemarker" {
+            return Ok(Vec::new());
+        }
+        if doc.text.len() > 256 << 10 {
+            return Err(Error::Invalid("FreeMarker 文档超过 256 KiB，无法格式化".into()));
+        }
+        Ok(format_edits(&doc.text, range, &options))
+    }
+}
+
+// ---- Prettier-style formatter (port of prettier-plugin-freemarker) ----
+//
+// Mirrors the Prettier plugin's printer: logical lines (long lines broken at
+// spaces, multi-line `<@macro ... />` calls joined when they end with `/>`),
+// then one pass of nesting counters for FTL blocks, JSON brackets, HTML tags
+// and macro calls. Inline blocks (single-line `<#if>...</#if>`, `<tag>...</tag>`,
+// `<@macro .../>`, ...) never change the counters.
+
+/// Inline HTML tags: an opening tag whose closing tag is on the same line stays inline.
+const INLINE_HTML_TAGS: &[&str] = &["span", "b", "i", "em", "strong", "small", "label", "a"];
+/// Prettier's default print width: longer logical lines are broken at spaces.
+const PRINT_WIDTH: usize = 80;
+
+#[derive(Default)]
+struct FmtState {
+    ftl: i32,
+    json: i32,
+    html: i32,
+    macros: i32,
+    pending_html_multiline: i32,
+    /// One entry per open `<#switch>`: whether it already had a `<#case>`/`<#default>`.
+    switch_stack: Vec<bool>,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn find_sub(cs: &[char], pat: &str) -> Option<usize> {
+    let p: Vec<char> = pat.chars().collect();
+    if p.is_empty() || p.len() > cs.len() {
+        return None;
+    }
+    (0..=cs.len() - p.len()).find(|&i| cs[i..i + p.len()] == p[..])
+}
+
+/// End index (exclusive) of a FreeMarker directive name (`[A-Za-z_][A-Za-z0-9_.-]*`) at `at`.
+fn parse_ftl_name(cs: &[char], at: usize) -> Option<usize> {
+    if at >= cs.len() {
+        return None;
+    }
+    let c = cs[at];
+    if !(c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let mut i = at + 1;
+    while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_' || cs[i] == '.' || cs[i] == '-') {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// End index (exclusive) of an HTML tag name `[A-Za-z][A-Za-z0-9-]*` or `${...}` at `at`.
+fn parse_tag_name(cs: &[char], at: usize) -> Option<usize> {
+    if at >= cs.len() {
+        return None;
+    }
+    if cs[at] == '$' && cs.get(at + 1) == Some(&'{') {
+        let mut i = at + 2;
+        while i < cs.len() && cs[i] != '}' {
+            i += 1;
+        }
+        return (i < cs.len()).then_some(i + 1);
+    }
+    if !cs[at].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = at + 1;
+    while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '-') {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// End index of `</NAME\s*>` at `at` (char index), or `None`.
+fn match_html_close(cs: &[char], at: usize) -> Option<usize> {
+    if cs.get(at) != Some(&'<') || cs.get(at + 1) != Some(&'/') {
+        return None;
+    }
+    let mut i = parse_tag_name(cs, at + 2)?;
+    while i < cs.len() && cs[i].is_whitespace() {
+        i += 1;
+    }
+    (cs.get(i) == Some(&'>')).then_some(i + 1)
+}
+
+fn count_html_closing_tags(cs: &[char]) -> i32 {
+    let mut count = 0;
+    let mut i = 0;
+    while i < cs.len() {
+        if let Some(end) = match_html_close(cs, i) {
+            count += 1;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn count_leading_html_closings(t: &str) -> i32 {
+    let cs: Vec<char> = t.trim().chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while let Some(end) = match_html_close(&cs, i) {
+        count += 1;
+        i = end;
+        while i < cs.len() && cs[i].is_whitespace() {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn has_prefix_kw(t: &str, prefix: &str) -> bool {
+    t.strip_prefix(prefix)
+        .is_some_and(|r| r.chars().next().map_or(true, |c| !is_word_char(c)))
+}
+
+fn is_ftl_closing_tag(t: &str) -> bool {
+    t.starts_with("</#")
+}
+
+fn is_else_like(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("<#") else {
+        return false;
+    };
+    ["else", "elseif", "recover"].iter().any(|kw| {
+        rest.strip_prefix(kw)
+            .is_some_and(|r| r.chars().next().map_or(true, |c| !is_word_char(c)))
+    })
+}
+
+fn is_case_like(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("<#") else {
+        return false;
+    };
+    ["case", "default"].iter().any(|kw| {
+        rest.strip_prefix(kw)
+            .is_some_and(|r| r.chars().next().map_or(true, |c| !is_word_char(c)))
+    })
+}
+
+fn is_ftl_block_opener(t: &str) -> bool {
+    if (t.starts_with("<#assign") || t.starts_with("<#local") || t.starts_with("<#global")) && !t.contains('=') {
+        return true;
+    }
+    ["<#if", "<#list", "<#macro", "<#function", "<#switch", "<#attempt", "<#compress", "<#escape"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+fn is_html_opener(t: &str) -> bool {
+    if !t.starts_with('<') {
+        return false;
+    }
+    if ["</", "<#", "[#", "<@", "<!", "<?"].iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    if t.ends_with("/>") {
+        return false;
+    }
+    let cs: Vec<char> = t.chars().collect();
+    let tag_name: Option<String> = parse_tag_name(&cs, 1).map(|end| cs[1..end].iter().collect());
+    let normalized = tag_name
+        .as_ref()
+        .filter(|n| !n.starts_with("${"))
+        .map(|n| n.to_ascii_lowercase());
+    if let Some(n) = normalized {
+        if INLINE_HTML_TAGS.contains(&n.as_str()) {
+            if let Some(gt) = cs.iter().position(|&c| c == '>') {
+                let after: Vec<char> = cs[gt + 1..].to_vec();
+                let pat = format!("</{n}");
+                if let Some(pos) = find_sub(&after, &pat) {
+                    let next = after.get(pos + pat.chars().count());
+                    if next.map_or(true, |c| !is_word_char(*c)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    true
+}
+
+fn is_macro_opener(t: &str) -> bool {
+    if t.contains("/>") || t.contains("</@") {
+        return false;
+    }
+    let Some(rest) = t.strip_prefix("<@") else {
+        return false;
+    };
+    let cs: Vec<char> = rest.chars().collect();
+    parse_ftl_name(&cs, 0).is_some()
+}
+
+fn is_macro_closing(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("</@") else {
+        return false;
+    };
+    let cs: Vec<char> = rest.chars().collect();
+    let Some(end) = parse_ftl_name(&cs, 0) else {
+        return false;
+    };
+    cs.get(end) == Some(&'>')
+}
+
+fn is_inline_assign_block(t: &str) -> bool {
+    let cs: Vec<char> = t.chars().collect();
+    let Some(p) = find_sub(&cs, "<#assign") else {
+        return false;
+    };
+    let after_kw = p + 8;
+    if after_kw < cs.len() && is_word_char(cs[after_kw]) {
+        return false;
+    }
+    let Some(gt) = cs.iter().skip(after_kw).position(|&c| c == '>') else {
+        return false;
+    };
+    let from = after_kw + gt + 1;
+    find_sub(&cs[from..], "</#assign>").is_some()
+}
+
+fn is_inline_ftl_block(t: &str) -> bool {
+    t.starts_with("<#") && t.contains("</#")
+}
+
+fn is_inline_html_block(t: &str) -> bool {
+    if !t.starts_with('<') {
+        return false;
+    }
+    if ["</", "<#", "<@", "<!", "<?"].iter().any(|p| t.starts_with(p)) {
+        return false;
+    }
+    let cs: Vec<char> = t.chars().collect();
+    if cs.first() != Some(&'<') {
+        return false;
+    }
+    let Some(name_end) = parse_tag_name(&cs, 1) else {
+        return false;
+    };
+    match cs.get(name_end) {
+        Some(c) if c.is_whitespace() || *c == '>' => {}
+        _ => return false,
+    }
+    let tag: Vec<char> = cs[1..name_end].to_vec();
+    let Some(gt) = cs.iter().position(|&c| c == '>') else {
+        return false;
+    };
+    let rest = &cs[gt + 1..];
+    let mut i = 0;
+    while i + 1 < rest.len() {
+        if rest[i] == '<' && rest[i + 1] == '/' {
+            let mut j = i + 2;
+            while j < rest.len() && rest[j].is_whitespace() {
+                j += 1;
+            }
+            if rest[j..].starts_with(&tag) {
+                let mut k = j + tag.len();
+                while k < rest.len() && rest[k].is_whitespace() {
+                    k += 1;
+                }
+                if rest.get(k) == Some(&'>') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_inline_macro_block(t: &str) -> bool {
+    let cs: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i + 1 < cs.len() {
+        if cs[i] == '<' && cs[i + 1] == '@' {
+            if let Some(name_end) = parse_ftl_name(&cs, i + 2) {
+                let boundary = cs.get(name_end).map_or(true, |c| !is_word_char(*c));
+                if boundary {
+                    let name: Vec<char> = cs[i + 2..name_end].to_vec();
+                    if let Some(gt_rel) = cs[name_end..].iter().position(|&c| c == '>') {
+                        let mut k = name_end + gt_rel + 1;
+                        while k + 2 < cs.len() {
+                            if cs[k] == '<' && cs[k + 1] == '/' && cs[k + 2] == '@' {
+                                let n2 = k + 3;
+                                if cs[n2..].starts_with(&name) && cs.get(n2 + name.len()) == Some(&'>') {
+                                    return true;
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_self_closing_macro_line(t: &str) -> bool {
+    t.starts_with("<@") && t.ends_with("/>") && !t.contains("</@")
+}
+
+fn is_inline_line(t: &str) -> bool {
+    is_inline_assign_block(t)
+        || is_inline_ftl_block(t)
+        || is_inline_html_block(t)
+        || is_inline_macro_block(t)
+        || is_self_closing_macro_line(t)
+}
+
+fn contains_html_tag(cs: &[char]) -> bool {
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '<' {
+            let mut j = i + 1;
+            if cs.get(j) == Some(&'/') {
+                j += 1;
+            }
+            if parse_tag_name(cs, j).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_piece(trimmed: &[char], parts: &mut Vec<String>, start: &mut usize, last_breakable: &mut isize, end_index: usize) {
+    let end = end_index.min(trimmed.len().saturating_sub(1));
+    let piece: String = trimmed[*start..=end].iter().collect();
+    let piece = piece.trim();
+    if !piece.is_empty() {
+        parts.push(piece.to_string());
+    }
+    *start = end + 1;
+    while *start < trimmed.len() && trimmed[*start].is_whitespace() {
+        *start += 1;
+    }
+    *last_breakable = -1;
+}
+
+/// Break a line longer than `print_width` at spaces outside tags/strings, or
+/// between a tag and the next tag.
+fn split_long_line(line: &str, print_width: usize) -> Vec<String> {
+    let trimmed: Vec<char> = line.trim().chars().collect();
+    if trimmed.len() <= print_width {
+        return vec![line.trim().to_string()];
+    }
+    let contains_html = contains_html_tag(&trimmed);
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut last_breakable: isize = -1;
+    let (mut in_single, mut in_double, mut in_tag) = (false, false, false);
+    let len = trimmed.len();
+    let mut i = 0usize;
+    while i < len {
+        let ch = trimmed[i];
+        let prev = if i > 0 { Some(trimmed[i - 1]) } else { None };
+        let escaped = prev == Some('\\');
+
+        if !in_tag && !escaped && ch == '<' && !in_single && !in_double {
+            in_tag = true;
+        }
+        if in_tag && !escaped {
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+            } else if ch == '\'' && !in_double {
+                in_single = !in_single;
+            }
+        }
+        if contains_html && !in_tag && !in_single && !in_double && ch.is_whitespace() {
+            last_breakable = i as isize;
+        }
+        if in_tag && !in_single && !in_double && ch == '>' {
+            in_tag = false;
+            let mut j = i + 1;
+            while j < len && trimmed[j].is_whitespace() {
+                j += 1;
+            }
+            if j < len && trimmed[j] == '<' {
+                push_piece(&trimmed, &mut parts, &mut start, &mut last_breakable, i);
+                i = j;
+                continue;
+            }
+            if contains_html {
+                last_breakable = i as isize;
+            }
+        }
+        if contains_html && (i + 1 - start) > print_width && last_breakable >= start as isize {
+            let lb = last_breakable as usize;
+            push_piece(&trimmed, &mut parts, &mut start, &mut last_breakable, lb);
+            i = start;
+            continue;
+        }
+        i += 1;
+    }
+    let tail: String = trimmed[start.min(len)..].iter().collect();
+    let tail = tail.trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    if parts.is_empty() {
+        vec![trimmed.iter().collect()]
+    } else {
+        parts
+    }
+}
+
+fn flush_pending(pending: &mut Option<Vec<String>>, logical: &mut Vec<String>, print_width: usize, force_split: bool) {
+    let Some(parts) = pending.take() else {
+        return;
+    };
+    let trimmed_parts: Vec<String> = parts.iter().map(|l| l.trim().to_string()).collect();
+    let joined = trimmed_parts.join(" ");
+    let should_join = !force_split && joined.trim_end().ends_with("/>");
+    let targets: Vec<String> = if should_join { vec![joined] } else { trimmed_parts };
+    for line in targets {
+        let pieces = split_long_line(&line, print_width);
+        if pieces.is_empty() {
+            logical.push(String::new());
+        } else {
+            logical.extend(pieces);
+        }
+    }
+}
+
+/// Split/join physical lines into the logical lines the printer indents.
+fn build_logical_lines(raw_lines: &[&str], print_width: usize) -> Vec<String> {
+    let mut logical: Vec<String> = Vec::new();
+    let mut pending: Option<Vec<String>> = None;
+    for raw in raw_lines {
+        let trimmed = raw.trim();
+        if let Some(parts) = pending.as_mut() {
+            parts.push(trimmed.to_string());
+            if trimmed.ends_with('>') {
+                let force_split = !trimmed.ends_with("/>");
+                flush_pending(&mut pending, &mut logical, print_width, force_split);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            logical.push(String::new());
+            continue;
+        }
+        if trimmed.starts_with("<@") && !trimmed.ends_with('>') && !trimmed.contains("</@") {
+            pending = Some(vec![trimmed.to_string()]);
+            continue;
+        }
+        let pieces = split_long_line(trimmed, print_width);
+        if pieces.is_empty() {
+            logical.push(String::new());
+        } else {
+            logical.extend(pieces);
+        }
+    }
+    flush_pending(&mut pending, &mut logical, print_width, true);
+    logical
+}
+
+fn format_logical(logical: &[String], unit: &str, state: &mut FmtState) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for line in logical {
+        let t = line.trim();
+        if t.is_empty() {
+            result.push(String::new());
+            continue;
+        }
+        let cs: Vec<char> = t.chars().collect();
+        let total_html_closings = count_html_closing_tags(&cs);
+        let leading_html_closings = count_leading_html_closings(t);
+        let html_closings_after = (total_html_closings - leading_html_closings).max(0);
+
+        if is_inline_line(t) {
+            let total = state.ftl + state.json + state.html + state.macros;
+            result.push(format!("{}{}", unit.repeat(total.max(0) as usize), t));
+            continue;
+        }
+
+        let json_close = t.starts_with('}') || t.starts_with(']');
+        let json_open = t.ends_with('{') || t.ends_with('[');
+        let self_closing = t.ends_with("/>");
+        let is_case_line = is_case_like(t);
+        let is_else_line = is_else_like(t);
+        let ftl_close_line = is_ftl_closing_tag(t);
+        let is_switch_opener = has_prefix_kw(t, "<#switch");
+        let is_switch_closing = t.starts_with("</#switch>");
+        let is_macro_closing_line = is_macro_closing(t) || t == "/>";
+        let is_macro_opening = is_macro_opener(t);
+        let is_html_opening = is_html_opener(t);
+
+        // Pre-adjustments: dedent for the printed line.
+        if is_switch_closing && !state.switch_stack.is_empty() {
+            let had_case = state.switch_stack.pop().unwrap_or(false);
+            if had_case && state.ftl > 0 {
+                state.ftl -= 1;
+            }
+        }
+        if ftl_close_line && state.ftl > 0 {
+            state.ftl -= 1;
+        }
+        if is_else_line && state.ftl > 0 {
+            state.ftl -= 1;
+        }
+        if is_case_line && state.ftl > 0 && state.switch_stack.last().copied().unwrap_or(false) {
+            state.ftl -= 1;
+        }
+        if json_close && state.json > 0 {
+            state.json -= 1;
+        }
+        if leading_html_closings > 0 && state.html > 0 {
+            let dec = leading_html_closings.min(state.html);
+            state.html -= dec;
+            state.pending_html_multiline = (state.pending_html_multiline - dec).max(0);
+        }
+        if is_macro_closing_line && state.macros > 0 {
+            state.macros -= 1;
+        }
+
+        let total = state.ftl + state.json + state.html + state.macros;
+        result.push(format!("{}{}", unit.repeat(total.max(0) as usize), t));
+
+        // Post-adjustments: depth for the following lines.
+        if json_open {
+            state.json += 1;
+        }
+        if is_ftl_block_opener(t) && !self_closing {
+            state.ftl += 1;
+        }
+        if (is_else_line || is_case_line) && !self_closing {
+            state.ftl += 1;
+        }
+        if is_switch_opener && !self_closing {
+            state.switch_stack.push(false);
+        }
+        if is_case_line {
+            if let Some(last) = state.switch_stack.last_mut() {
+                *last = true;
+            }
+        }
+        if is_html_opening {
+            state.html += 1;
+            if !t.ends_with("/>") {
+                state.pending_html_multiline += 1;
+            }
+        }
+        if is_macro_opening {
+            state.macros += 1;
+        }
+        if html_closings_after > 0 {
+            let dec = html_closings_after.min(state.html);
+            state.html -= dec;
+            state.pending_html_multiline = (state.pending_html_multiline - dec).max(0);
+        }
+        if state.pending_html_multiline > 0 && !t.starts_with('<') && t.ends_with("/>") {
+            state.pending_html_multiline -= 1;
+            if self_closing && state.html > 0 {
+                state.html -= 1;
+            }
+        }
+    }
+    result
+}
+
+fn format_unit(options: &FormatOptions) -> String {
+    if options.insert_spaces {
+        " ".repeat(options.tab_size.clamp(1, 8) as usize)
+    } else {
+        "\t".to_string()
+    }
+}
+
+/// Format the whole document (or the selected lines) in the Prettier style of
+/// prettier-plugin-freemarker. Output uses `\n` line endings.
+fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions) -> Vec<TextEdit> {
+    let unit = format_unit(options);
+    let raw: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let n = raw.len();
+
+    let (l0, l1) = match range {
+        Some(r) => {
+            let l0 = (r.start.line as usize).min(n - 1);
+            let mut l1 = (r.end.line as usize).min(n - 1);
+            if l1 > l0 && r.end.character == 0 {
+                l1 -= 1;
+            }
+            (l0, l1)
+        }
+        None => (0, n - 1),
+    };
+    if l0 > l1 {
+        return Vec::new();
+    }
+
+    let mut starts = Vec::with_capacity(n);
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        starts.push(offset);
+        offset += line.len() + 1;
+    }
+
+    let (span_start, span_end, replacement) = if l0 == 0 && l1 == n - 1 {
+        let logical = build_logical_lines(&raw, PRINT_WIDTH);
+        let mut state = FmtState::default();
+        let out = format_logical(&logical, &unit, &mut state).join("\n");
+        (0usize, text.len(), out)
+    } else {
+        // Run the formatter over the prefix to get the nesting state at l0.
+        let prefix = build_logical_lines(&raw[..l0], PRINT_WIDTH);
+        let mut state = FmtState::default();
+        let _ = format_logical(&prefix, &unit, &mut state);
+        let slice = build_logical_lines(&raw[l0..=l1], PRINT_WIDTH);
+        let out = format_logical(&slice, &unit, &mut state).join("\n");
+        let start = starts[l0];
+        if l1 + 1 < n {
+            (start, starts[l1 + 1], format!("{out}\n"))
+        } else {
+            (start, text.len(), out)
+        }
+    };
+    if text[span_start..span_end] == replacement {
+        return Vec::new();
+    }
+    vec![TextEdit {
+        range: EditorRange::new(position(text, span_start), position(text, span_end)),
+        text: replacement,
+    }]
+}
+
+/// Byte range of the identifier-like word at `offset` (or touching it).
+fn word_at(text: &str, offset_at: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    if offset_at > b.len() {
+        return None;
+    }
+    let mut start = offset_at;
+    while start > 0 && is_ident(b[start - 1]) {
+        start -= 1;
+    }
+    let mut end = offset_at;
+    while end < b.len() && is_ident(b[end]) {
+        end += 1;
+    }
+    (start < end).then_some((start, end))
+}
+
+/// Find the header `<#macro name ...>` (or function/assign/global/local) of a
+/// declaration named `name` in the same document; byte range of the header.
+fn find_decl_header(text: &str, name: &str) -> Option<(usize, usize)> {
+    for kw in ["macro", "function", "assign", "global", "local"] {
+        let pat = format!("<#{kw}");
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(&pat) {
+            let at = from + pos;
+            let after_kw = at + pat.len();
+            if text.as_bytes().get(after_kw).is_some_and(|c| c.is_ascii_whitespace()) {
+                let rest = text[after_kw..].trim_start();
+                if let Some(after_name) = rest.strip_prefix(name) {
+                    let whole = after_name.as_bytes().first().map_or(true, |c| !is_ident(*c));
+                    if whole {
+                        if let Some(gt) = text[at..].find('>') {
+                            return Some((at, at + gt + 1));
+                        }
+                    }
+                }
+            }
+            from = at + pat.len();
+        }
+    }
+    None
+}
+
+fn directive_doc(name: &str) -> Option<&'static str> {
+    let base = name.strip_prefix("end").unwrap_or(name);
+    Some(match base {
+        "if" => "**`<#if condition>` … `</#if>`**\n\n条件为真时输出块内内容；可配合 `<#elseif condition>`、`<#else>`。",
+        "elseif" => "**`<#elseif condition>`**\n\n在前面的条件都不成立时再判断一次。",
+        "else" => "**`<#else>`**\n\n前面的条件都不成立时执行的分支。",
+        "list" => "**`<#list sequence as item>` … `</#list>`**\n\n遍历序列或集合。可写成 `as item, index` 同时取循环变量；`<#sep>` 输出分隔符，`<#break>` 提前结束。",
+        "sep" => "**`<#sep>` … `</#sep>`**\n\n在 `<#list>` 迭代中，除最后一次外每次输出之间插入的内容。",
+        "macro" => "**`<#macro name(param1, param2)>` … `</#macro>`**\n\n定义自定义指令。调用：`<@name param1=... />`，或带嵌套内容 `<@name>…</@name>`（宏内用 `<#nested>`）。",
+        "function" => "**`<#function name(args)>` … `</#function>`**\n\n定义函数，用 `<#return value>` 返回结果，在表达式中调用 `${name(args)}`。",
+        "assign" => "**`<#assign name = expression>`**\n\n在当前命名空间创建或替换变量。也可用块形式 `<#assign name>…</#assign>`。",
+        "global" => "**`<#global name = expression>`**\n\n类似 `assign`，但变量对整个环境（所有命名空间）可见。",
+        "local" => "**`<#local name = expression>`**\n\n在宏/函数内部创建局部变量。",
+        "include" => "**`<#include \"path.ftl\">`**\n\n在当前输出位置插入另一个模板的输出。",
+        "import" => "**`<#import \"lib.ftl\" as ns>`**\n\n导入另一个模板的命名空间，用 `ns.macroName` / `ns.var` 访问其中的宏和变量。",
+        "namespace" => "**`<#namespace name = \"lib.ftl\">`**\n\n为模板创建新的命名空间。",
+        "nested" => "**`<#nested>`**\n\n在宏定义内执行调用方传入的嵌套内容（`<@macro>…</@macro>` 之间的部分）。",
+        "return" => "**`<#return value>`**\n\n从 `<#function>`（或宏）返回；表达式省略时返回空值。",
+        "break" => "**`<#break>`**\n\n结束当前 `<#list>` 迭代。",
+        "continue" => "**`<#continue>`**\n\n跳过当前迭代，进入下一次。",
+        "compress" => "**`<#compress>` … `</#compress>`**\n\n去除块内多余的空白和换行。",
+        "attempt" => "**`<#attempt>` … `<#recover>` … `</#attempt>`**\n\n异常处理：`attempt` 块出错时执行 `recover` 块。",
+        "recover" => "**`<#recover>`**\n\n`<#attempt>` 失败时执行的分支。",
+        "switch" => "**`<#switch value>` … `<#case v>` … `<#default>` … `</#switch>`**\n\n多分支选择。",
+        "case" => "**`<#case value>`**\n\n`<#switch>` 的一个分支。",
+        "setting" => "**`<#setting name=value>`**\n\n在模板内设置 `locale`、`number_format`、`boolean_format` 等。",
+        "ftl" => "**`<#ftl output_format=\"HTML\">`**\n\n模板文件头设置，指定 `output_format`、`encoding` 等。",
+        "outputFormat" => "**`<#outputFormat \"HTML\">`**\n\n设置之后输出的转义/输出格式。",
+        "stop" => "**`<#stop reason>`**\n\n中止模板处理并报错，`reason` 显示在错误信息中。",
+        "flush" => "**`<#flush>`**\n\n刷新输出缓冲，使已生成的内容立即发送。",
+        "escape" => "**`<#escape x as ...>` … `</#escape>`**\n\n转义其内部的所有插值，如 `<#escape x as x?html>`。",
+        "noescape" => "**`<#noescape>`**\n\n在 `<#escape>` 块内临时关闭转义。",
+        "noparse" => "**`<#noparse>` … `</#noparse>`**\n\n原样输出块内内容，不解析其中的 FreeMarker 语法。",
+        "items" => "**`<#items as item>` … `</#items>`**\n\n用于 `<#list>` 内部的分段迭代块。",
+        _ => return None,
+    })
+}
+
+fn builtin_doc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "size" | "length" => "**`?size`** — 序列、映射或字符串的元素个数（`length` 是旧别名）。",
+        "upper_case" => "**`?upper_case`** — 将字符串转为大写。",
+        "lower_case" => "**`?lower_case`** — 将字符串转为小写。",
+        "cap_first" => "**`?cap_first`** — 把字符串第一个字母转成大写。",
+        "uncap_first" => "**`?uncap_first`** — 把字符串第一个字母转成小写。",
+        "capitalize" => "**`?capitalize`** — 每个单词首字母大写，其余小写。",
+        "trim" => "**`?trim`** — 去掉字符串两端的空白。",
+        "starts_with" => "**`?starts_with(prefix)`** — 字符串是否以指定前缀开头（布尔值）。",
+        "ends_with" => "**`?ends_with(suffix)`** — 字符串是否以指定后缀结尾（布尔值）。",
+        "contains" => "**`?contains(substring)`** — 字符串是否包含指定子串（布尔值）。",
+        "index_of" => "**`?index_of(substring, start?)`** — 子串第一次出现的位置，找不到返回 -1。",
+        "last_index_of" => "**`?last_index_of(substring)`** — 子串最后一次出现的位置，找不到返回 -1。",
+        "split" => "**`?split(separator)`** — 按分隔符把字符串拆成序列。",
+        "join" => "**`?join(separator)`** — 用分隔符把序列各元素连接成字符串。",
+        "replace" => "**`?replace(from, to)`** — 把字符串里的 `from` 全部替换为 `to`。",
+        "substring" => "**`?substring(from, to?)`** — 截取字符串的一部分。",
+        "default" => "**`?default(value)`** — 值为缺失或空时返回 `value`。",
+        "exists" => "**`?exists`** — 变量是否存在（布尔值）。",
+        "has_content" => "**`?has_content`** — 值存在且非空（非空字符串、非空序列等，布尔值）。",
+        "is_string" => "**`?is_string`** — 值是否为字符串。",
+        "is_number" => "**`?is_number`** — 值是否为数字。",
+        "is_boolean" => "**`?is_boolean`** — 值是否为布尔值。",
+        "is_sequence" => "**`?is_sequence`** — 值是否为序列。",
+        "is_hash" => "**`?is_hash`** — 值是否为映射（哈希）。",
+        "is_date" => "**`?is_date`** / **`?is_datetime`** / **`?is_time`** — 值是否为日期/日期时间/时间。",
+        "is_macro" => "**`?is_macro`** — 值是否为宏（自定义指令）。",
+        "is_method" => "**`?is_method`** — 值是否为方法。",
+        "is_null" => "**`?is_null`** — 值是否为 null。",
+        "string" => "**`?string`** — 按当前格式设置把值转为字符串；可带格式参数。",
+        "number" => "**`?number`** — 把字符串解析成数字。",
+        "date" => "**`?date`** — 把值转成日期（可带格式）。",
+        "datetime" => "**`?datetime`** — 把值转成日期时间（可带格式）。",
+        "time" => "**`?time`** — 把值转成时间（可带格式）。",
+        "boolean" => "**`?boolean`** — 把值转成布尔值。",
+        "c" => "**`?c`** — 计算机语言格式输出（数字不带分组，日期用 ISO 形式）。",
+        "html" => "**`?html`** — HTML 转义（`<`、`>`、`&`、引号等）。",
+        "xml" => "**`?xml`** — XML 转义。",
+        "url" => "**`?url`** — URL 编码。",
+        "json_string" => "**`?json_string`** — 输出带引号的 JSON 字符串字面量。",
+        "seq_contains" => "**`?seq_contains(value)`** — 序列是否包含某元素。",
+        "seq_index_of" => "**`?seq_index_of(value)`** — 元素在序列中第一次出现的位置。",
+        "sort" => "**`?sort`** — 对序列排序后返回新序列。",
+        "sort_by" => "**`?sort_by(subVariable)`** — 按元素的某个子变量排序。",
+        "reverse" => "**`?reverse`** — 反转序列。",
+        "first" => "**`?first`** — 序列的第一个元素。",
+        "last" => "**`?last`** — 序列的最后一个元素。",
+        "min" => "**`?min`** — 序列中的最小值。",
+        "max" => "**`?max`** — 序列中的最大值。",
+        "round" => "**`?round`** — 四舍五入取整。",
+        "floor" => "**`?floor`** — 向下取整。",
+        "ceil" => "**`?ceil`** — 向上取整。",
+        "abs" => "**`?abs`** — 绝对值。",
+        "int" => "**`?int`** — 取整数部分。",
+        "keys" => "**`?keys`** — 映射的所有键组成的序列。",
+        "values" => "**`?values`** — 映射的所有值组成的序列。",
+        "eval" => "**`?eval`** — 把字符串作为 FreeMarker 表达式求值。",
+        "interpret" => "**`?interpret`** — 把字符串作为模板解析。",
+        "new" => "**`?new`** — 实例化一个 Java 类（如 `?new()`）。",
+        "chunk" => "**`?chunk(size)`** — 把序列按固定长度分块。",
+        "filter" => "**`?filter(predicate)`** — 按条件过滤序列。",
+        "map" => "**`?map(transformer)`** — 对序列每个元素做变换。",
+        "word_wrap" => "**`?word_wrap(width)`** — 按宽度折行。",
+        "matches" => "**`?matches(regex)`** — 用正则表达式匹配字符串。",
+        "then" => "**`?then(a, b)`** — 类似三元表达式：布尔为真取 `a`，否则取 `b`。",
+        "number_to_date" => "**`?number_to_date`** — 数字转日期。",
+        "number_to_datetime" => "**`?number_to_datetime`** — 数字转日期时间。",
+        "number_to_time" => "**`?number_to_time`** — 数字转时间。",
+        _ => return None,
+    })
+}
+
+openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, language_features);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_all_delimiters() {
+        let text = "<#-- c -->\n<#if user.active>\n${user.name?upper_case}\n</#if>";
+        let tokens = lex(text);
+        assert!(tokens.iter().any(|t| t.kind == Highlight::Comment));
+        assert!(tokens.iter().any(|t| t.kind == Highlight::Keyword));
+        assert!(tokens.iter().any(|t| t.kind == Highlight::FunctionCall));
+        assert!(tokens.iter().any(|t| t.kind == Highlight::FunctionCall && text[t.range.clone()].contains("upper_case")));
+        assert!(tokens.iter().any(|t| t.kind == Highlight::Variable && &text[t.range.clone()] == "name"));
+    }
+
+    #[test]
+    fn strings_and_numbers() {
+        let text = "<#assign x = 42><#if x == \"a'b\">ok</#if>";
+        let tokens = lex(text);
+        assert!(tokens.iter().any(|t| t.kind == Highlight::Number && &text[t.range.clone()] == "42"));
+        assert!(tokens.iter().any(|t| t.kind == Highlight::String));
+    }
+
+    #[test]
+    fn structure_and_folding() {
+        let text = "<#macro box>\n  hi\n</#macro>";
+        let (symbols, folds) = structure(text);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "box");
+        assert!(folds.iter().any(|f| f.kind == FoldKind::Region));
+    }
+
+    #[test]
+    fn comment_folding() {
+        let text = "<#-- a\nb\nc -->";
+        let (_, folds) = structure(text);
+        assert!(folds.iter().any(|f| f.kind == FoldKind::Comment));
+    }
+
+    #[test]
+    fn completion_directives() {
+        let text = "<#if";
+        let items = completion_items(text, text.len(), true);
+        assert!(items.iter().any(|i| i.label == "if"));
+        assert!(items.iter().any(|i| i.label == "list"));
+        assert!(items.iter().any(|i| i.snippet));
+    }
+
+    #[test]
+    fn completion_builtins() {
+        let text = "${user.name?up";
+        let items = completion_items(text, text.len(), true);
+        assert!(items.iter().any(|i| i.label == "upper_case"));
+        assert!(!items.iter().any(|i| i.label == "if"));
+    }
+
+    #[test]
+    fn no_completion_in_plain_text() {
+        let text = "hello world";
+        let items = completion_items(text, text.len(), true);
+        assert!(items.is_empty());
+    }
+
+    fn doc(text: &str) -> Document {
+        Document {
+            path: "C:/proj/t.ftl".into(),
+            language: "freemarker".into(),
+            version: 0,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn hover_knows_directives_and_builtins() {
+        let text = "<#if user.active>${user.name?upper_case}</#if>";
+        let mut p = FreeMarker;
+        let at = text.find("if").unwrap();
+        let h = p.hover(&doc(text), position(text, at)).expect("directive hover");
+        assert!(h.markdown.contains("<#if"));
+        assert!(h.markdown.contains("</#if>"));
+        let up = text.find("upper_case").unwrap();
+        let h = p.hover(&doc(text), position(text, up)).expect("builtin hover");
+        assert!(h.markdown.contains("upper_case"));
+        let v = text.find("active").unwrap();
+        assert!(p.hover(&doc(text), position(text, v)).is_none());
+    }
+
+    #[test]
+    fn hover_on_macro_call_shows_its_header() {
+        let text = "<#macro box(w, h)>x</#macro>\n<@box w=1 h=2/>";
+        let mut p = FreeMarker;
+        let at = text.rfind("box").unwrap();
+        let h = p.hover(&doc(text), position(text, at)).expect("macro hover");
+        assert!(h.markdown.contains("<#macro box(w, h)>"));
+    }
+
+    #[test]
+    fn definition_jumps_to_declaration() {
+        let text = "<#macro box(w, h)>x</#macro>\n<@box w=1 h=2/>";
+        let mut p = FreeMarker;
+        let at = text.rfind("box").unwrap();
+        let locs = p.definition(&doc(text), position(text, at));
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "C:/proj/t.ftl");
+        assert_eq!(locs[0].range.start.line, 0);
+        assert_eq!(locs[0].range.start.character, 0);
+        // a built-in has no declaration to jump to
+        let t2 = "${x?size}";
+        let at = t2.find("size").unwrap();
+        assert!(p.definition(&doc(t2), position(t2, at)).is_empty());
+    }
+
+    #[test]
+    fn highlights_occurrences_in_document() {
+        let text = "<#list users as item>${item}</#list>";
+        let mut p = FreeMarker;
+        let at = text.find("item").unwrap();
+        let hs = p.document_highlights(&doc(text), position(text, at));
+        assert_eq!(hs.len(), 2);
+        assert!(hs.iter().all(|h| h.kind == "text"));
+    }
+
+    /// Regression: byte-wise scanning must never slice inside a multi-byte
+    /// UTF-8 character, and every caret position on a char boundary must
+    /// survive hover/definition/document_highlights.
+    #[test]
+    fn multibyte_text_does_not_panic() {
+        let zh = "烫".repeat(60);
+        let text = format!(
+            "<#-- 中文注释 {zh} -->\n<p>{zh}</p>\n<#if x>烫${{x?upper_case}}烫</#if>\n<#macro box a>\n烫\n</#macro>\n<@box a=1/>\n<#assign y = \"烫烫\">"
+        );
+        let tokens = lex(&text);
+        assert!(tokens.iter().any(|t| t.kind == Highlight::Comment));
+        let (symbols, folds) = structure(&text);
+        assert!(symbols.iter().any(|s| s.name == "box"));
+        assert!(symbols.iter().any(|s| s.name == "y"));
+        assert!(folds.iter().any(|f| f.kind == FoldKind::Region));
+        let d = doc(&text);
+        let mut p = FreeMarker;
+        for (idx, _) in text.char_indices() {
+            let pos = position(&text, idx);
+            let _ = p.hover(&d, pos);
+            let _ = p.definition(&d, pos);
+            let _ = p.document_highlights(&d, pos);
+        }
+        let _ = completion_items(&text, text.len(), true);
+    }
+
+    fn two_spaces() -> FormatOptions {
+        FormatOptions { tab_size: 2, insert_spaces: true }
+    }
+
+    fn formatted(text: &str) -> String {
+        let edits = format_edits(text, None, &two_spaces());
+        if edits.is_empty() { text.to_string() } else { edits[0].text.clone() }
+    }
+
+    // Golden outputs produced by Prettier 3.10.3 + prettier-plugin-freemarker 1.0.2
+    // (default options: tabWidth 2, printWidth 80).
+
+    #[test]
+    fn format_matches_prettier_basic() {
+        let text = "<#if user>\n<p>hi</p>\n  <ul>\n<li>a</li>\n<li>b</li>\n</ul>\n</#if>";
+        assert_eq!(
+            formatted(text),
+            "<#if user>\n  <p>hi</p>\n  <ul>\n    <li>a</li>\n    <li>b</li>\n  </ul>\n</#if>"
+        );
+        let once = formatted(text);
+        assert!(format_edits(&once, None, &two_spaces()).is_empty());
+    }
+
+    #[test]
+    fn format_matches_prettier_else_macro() {
+        let text = "<#macro box w>\n<#if w>\n<span>yes</span>\n<#else>\n<span>no</span>\n</#if>\n</#macro>";
+        assert_eq!(
+            formatted(text),
+            "<#macro box w>\n  <#if w>\n    <span>yes</span>\n  <#else>\n    <span>no</span>\n  </#if>\n</#macro>"
+        );
+    }
+
+    #[test]
+    fn format_matches_prettier_switch_case() {
+        let text = "<#switch type>\n<#case \"a\">\n<p>A</p>\n<#break>\n<#case \"b\">\n<p>B</p>\n<#default>\n<p>other</p>\n</#switch>";
+        assert_eq!(
+            formatted(text),
+            "<#switch type>\n  <#case \"a\">\n    <p>A</p>\n    <#break>\n  <#case \"b\">\n    <p>B</p>\n  <#default>\n    <p>other</p>\n</#switch>"
+        );
+    }
+
+    #[test]
+    fn format_matches_prettier_long_line_split() {
+        let text = "<div class=\"a\"><span class=\"very-long-class-name\">hello world this is a long text exceeding the eighty column print width for sure yes</span></div>";
+        assert_eq!(
+            formatted(text),
+            "<div class=\"a\">\n  <span class=\"very-long-class-name\">hello world this is a long text exceeding the\n    eighty column print width for sure yes</span>\n</div>"
+        );
+    }
+
+    #[test]
+    fn format_matches_prettier_macro_join() {
+        let text = "<@myMacro\nattr=\"value\"\nother=\"x\"\n/>\n<#assign block>\nsome content\n</#assign>\n<#-- comment -->\n<#assign x = 1>";
+        assert_eq!(
+            formatted(text),
+            "<@myMacro attr=\"value\" other=\"x\" />\n<#assign block>\n  some content\n</#assign>\n<#-- comment -->\n<#assign x = 1>"
+        );
+    }
+
+    #[test]
+    fn format_matches_prettier_inline_html() {
+        let text = "<ul><li>one</li><li>two</li></ul>\n<form><input type=\"text\"/><button>go</button></form>\n<p>text <a href=\"/x\">link</a> more</p>";
+        assert_eq!(formatted(text), text);
+    }
+
+    #[test]
+    fn format_selection_uses_document_state() {
+        let text = "<#if user>\n<p>hi</p>\n</#if>";
+        let range = EditorRange::new(Position { line: 1, character: 0 }, Position { line: 1, character: 9 });
+        let edits = format_edits(text, Some(range), &two_spaces());
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].text, "  <p>hi</p>\n");
+        assert_eq!(edits[0].range.start.line, 1);
+        assert_eq!(edits[0].range.end.line, 2);
+    }
+
+    #[test]
+    fn format_respects_tabs_and_normalizes_crlf() {
+        let text = "<#if x>\r\n<p>a</p>\r\n</#if>";
+        let edits = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: false });
+        assert_eq!(edits[0].text, "<#if x>\n\t<p>a</p>\n</#if>");
+    }
+
+}
