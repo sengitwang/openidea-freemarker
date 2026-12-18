@@ -31,7 +31,21 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
 - **Inlay hints**: loop variables show their source list; positional macro arguments show the formal parameter name.
 - **Formatting refinements**: 2-space and 4-space presets (default 4), `<pre>`/`<textarea>` whitespace preserved verbatim, and selection-only formatting for documents over 256 KiB.
 
-No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Rename and cross-file Find Usages are still LSP-only operations; the plugin API has no provider for them.
+### 0.3.0 additions
+
+- **Cross-file navigation** (needs the `project.read` capability, requested on install):
+  - Go to Declaration from `<@ns.macroName>` / `${ns.var}` jumps into the template imported by `<#import "lib.ftl" as ns>`;
+  - Clickable template paths inside `<#include>` / `<#import>` / `<#namespace>` literals (Ctrl+click or the document-links underline);
+  - Hover over `ns.macroName` shows the macro header from the imported template;
+  - Completion of project template paths inside include/import strings, and of the macros/functions of an imported namespace after `ns.`.
+- **Semantic tokens**: the lexer's tokens are exported as LSP semantic tokens (keywords, strings, numbers, comments, variables, built-in functions, operators), so themes that support semantic highlighting render built-ins and directive syntax more precisely than TextMate alone.
+- **More diagnostics**:
+  - a macro/function declared but never used in the document (`unused-declaration`);
+  - `?eval` / `?new` / `?interpret` flagged as an injection risk (`unsafe-builtin`);
+  - `<#assign>` inside a macro/function suggests `<#local>` with a one-click quick fix (`assign-in-macro`).
+- **End-tag inlay hints**: a closing `</#if>` / `</#list>` deep in nesting shows a hint naming its matching opening directive.
+
+No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Rename is still an LSP-only operation (the plugin API has no provider for it); cross-file navigation is provided natively through the `project.read` capability described below.
 
 ## Installation
 
@@ -69,7 +83,7 @@ Keep the signing key outside this repository.
 
 ## Permissions
 
-None. The plugin declares no capabilities: it only transforms text it is given; it does not read project files, run processes or access the network.
+Since 0.3.0 the plugin requests `project.read`: reading templates in the open project is what powers cross-file Go to Declaration, template-path completion and clickable `<#import>`/`<#include>` paths. It does not write files, run processes or access the network. OpenIDEA asks for this permission once at install/upgrade time.
 
 ## Technical details
 

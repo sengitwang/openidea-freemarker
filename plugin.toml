@@ -1,11 +1,12 @@
 id = "sengitwang.freemarker"
 name = "FreeMarker"
-version = "0.2.0"
-description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins and common expressions, hover documentation, Go to Declaration for macros and variables, same-document occurrence highlighting, and Prettier-style formatting (prettier-plugin-freemarker compatible: 80-column line breaking, multiline macro joining, FTL/HTML/JSON nesting indentation; whole file or selection)."
+version = "0.3.0"
+description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting and semantic tokens for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins and common expressions, hover documentation, Go to Declaration for macros and variables — including across files through <#import>/<#include>, with clickable template paths — same-document occurrence highlighting, and Prettier-style formatting (prettier-plugin-freemarker compatible: 80-column line breaking, multiline macro joining, FTL/HTML/JSON nesting indentation; whole file or selection)."
 authors = ["sengitwang"]
 license = "MIT"
 homepage = "https://github.com/sengitwang/openidea-freemarker"
-change-notes = """0.2.0: diagnostics and quick fixes for unclosed/mismatched tags and typos; context-aware completion with declared variables and signature help; Ctrl+W selection ranges; JS/CSS injection in script/style; inlay hints for loop variables and macro parameters; whitespace-preserving formatting for pre/textarea and selection-only formatting for large documents; fuzz-tested UTF-8 safety.
+change-notes = """0.3.0: cross-file navigation — Go to Definition and hover across <#import>/<#include> (project.read capability), clickable template paths, completion of template paths and imported-namespace macros; semantic tokens; diagnostics for unused macros/functions, ?eval/?new/?interpret injection risk and <#assign> inside macros (quick fix to <#local>); end-tag inlay hints naming the matching opening directive.
+0.2.0: diagnostics and quick fixes for unclosed/mismatched tags and typos; context-aware completion with declared variables and signature help; Ctrl+W selection ranges; JS/CSS injection in script/style; inlay hints for loop variables and macro parameters; whitespace-preserving formatting for pre/textarea and selection-only formatting for large documents; fuzz-tested UTF-8 safety.
 0.1.0: file type, syntax highlighting, structure view, folding, completion, hover docs, Go to Declaration, document highlights and Prettier-style formatting."""
 categories = ["languages"]
 icon = "icon.svg"
@@ -14,11 +15,11 @@ wasm = "dist/plugin.wasm"
 activation = ["on-language:freemarker"]
 
 [capabilities]
-required = []
+required = ["project.read"]
 optional = []
 
 [[contributes.providers]]
-kinds = ["completion", "hover", "definition", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "injections", "signature-help", "inlay-hints"]
+kinds = ["completion", "hover", "definition", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "injections", "signature-help", "inlay-hints", "document-links", "semantic-tokens"]
 languages = ["freemarker"]
 
 [[contributes.languages]]

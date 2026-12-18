@@ -13,11 +13,12 @@ use std::ops::Range;
 use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::hover::{Hover, HoverProvider};
 use openidea_plugin::inlay_hints::{InlayHint, InlayHints, InlayKind};
-use openidea_plugin::language_features::{FormatOptions, Highlight as DocHighlight, Injection, Injections, LanguageFeatures, Parameter, ParameterLabel, Signature, SignatureHelp};
+use openidea_plugin::language_features::{DocumentLink, FormatOptions, Highlight as DocHighlight, Injection, Injections, LanguageFeatures, Parameter, ParameterLabel, Signature, SignatureHelp};
 use openidea_plugin::providers::{CodeAction, CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::semantic_tokens::{SemanticToken, SemanticTokens, TokenKind};
 use openidea_plugin::syntax::{Fold, FoldKind, Highlight, Symbol, SymbolKind, SyntaxProvider, Token};
 use openidea_plugin::text::{offset, position};
-use openidea_plugin::{Diagnostic, Error, Invocation, Location, Plugin, Position, Range as EditorRange, Severity, TextEdit};
+use openidea_plugin::{Diagnostic, Error, Invocation, Location, Plugin, Position, Project, Range as EditorRange, Severity, TextEdit};
 
 const MAX_SYNTAX_BYTES: usize = 256 << 10;
 const MAX_SYNTAX_TOKENS: usize = 16_384;
@@ -38,7 +39,7 @@ const BUILTINS: &[&str] = &[
     "string", "number", "boolean", "c", "html", "xml", "url", "json_string", "keys", "values",
     "first", "last", "join", "sort", "reverse", "seq_contains", "seq_index_of", "chunk",
     "round", "floor", "ceil", "abs", "int", "index_of", "substring", "split", "replace",
-    "matches", "starts_with", "ends_with", "contains", "word_wrap", "eval", "interpret",
+    "matches", "starts_with", "ends_with", "contains", "word_wrap", "eval", "interpret", "new",
 ];
 
 const KEYWORDS: &[&str] = &["true", "false", "null", "in", "as", "and", "or", "not", "gt", "lt", "gte", "lte", "eq", "ne"];
@@ -521,6 +522,8 @@ fn problems(text: &str) -> Vec<Problem> {
     let (tags, comments) = scan_tags(text);
     let mut stack: Vec<(&str, Range<usize>)> = Vec::new();
     let mut declarations: Vec<String> = Vec::new();
+    // (name, name_range, header_range, kind) for the unused-declaration check.
+    let mut declared: Vec<(String, Range<usize>, Range<usize>, &str)> = Vec::new();
 
     for tag in &tags {
         if in_comment(tag.range.start, &comments) {
@@ -548,6 +551,18 @@ fn problems(text: &str) -> Vec<Problem> {
             if BLOCK_TAGS.contains(&name) {
                 stack.push((name, tag.range.clone()));
             }
+            if name == "assign" && stack.iter().any(|(n, _)| *n == "macro" || *n == "function") {
+                out.push(Problem {
+                    range: tag.name_range.clone(),
+                    severity: Severity::Warning,
+                    message: "在宏或函数内部建议使用 `<#local>`，避免变量泄漏到命名空间".into(),
+                    code: "assign-in-macro",
+                    fix: Some(Fix::Replace {
+                        range: tag.name_range.clone(),
+                        text: "local".to_string(),
+                    }),
+                });
+            }
             if BRANCH_TAGS.contains(&name) {
                 let owner = if name == "case" || name == "default" { "switch" } else { "if" };
                 if !stack.iter().any(|(open, _)| *open == owner) {
@@ -562,7 +577,9 @@ fn problems(text: &str) -> Vec<Problem> {
             }
             if matches!(name, "macro" | "function") {
                 if let Some(arg) = &tag.argument {
-                    let decl = text[arg.clone()].trim_start().split_whitespace().next().unwrap_or("");
+                    let raw = text[arg.clone()].trim_start();
+                    let decl_name = raw.split(|c: char| c.is_whitespace() || c == '=' || c == '(').next().unwrap_or("");
+                    let decl = raw.split_whitespace().next().unwrap_or("");
                     if !decl.is_empty() {
                         if declarations.iter().any(|d| d == decl) {
                             out.push(Problem {
@@ -574,6 +591,11 @@ fn problems(text: &str) -> Vec<Problem> {
                             });
                         } else {
                             declarations.push(decl.to_string());
+                            if decl_name.bytes().all(is_ident) {
+                                let lead = text[arg.clone()].len() - raw.len();
+                                let nr = (arg.start + lead)..(arg.start + lead + decl_name.len());
+                                declared.push((decl_name.to_string(), nr, tag.range.clone(), name));
+                            }
                         }
                     }
                 }
@@ -651,9 +673,20 @@ fn problems(text: &str) -> Vec<Problem> {
                     e += 1;
                 }
                 let word = &body[s..e];
+                let abs = interp.body.start + s..interp.body.start + e;
+                if matches!(word, "eval" | "new" | "interpret") {
+                    out.push(Problem {
+                        range: abs,
+                        severity: Severity::Warning,
+                        message: format!("`?{word}` 会动态执行模板或表达式，存在注入风险，仅应对可信内容使用"),
+                        code: "unsafe-builtin",
+                        fix: None,
+                    });
+                    i = e;
+                    continue;
+                }
                 if !BUILTINS.contains(&word) {
                     let suggestion = nearest(word, BUILTINS);
-                    let abs = interp.body.start + s..interp.body.start + e;
                     let mut message = format!("未知的内建函数 `?{word}`");
                     if let Some(x) = suggestion {
                         message.push_str(&format!("，是否输入了 `?{x}`？"));
@@ -670,6 +703,52 @@ fn problems(text: &str) -> Vec<Problem> {
                 continue;
             }
             i += 1;
+        }
+    }
+
+    // Macros and functions declared but never used in this document.
+    for (name, name_range, header, kind) in declared {
+        let used = if kind == "macro" {
+            let pat = format!("<@{name}");
+            let mut from = 0;
+            let mut found = false;
+            while let Some(pos) = text[from..].find(&pat) {
+                let at = from + pos;
+                let after = at + pat.len();
+                if text.as_bytes().get(after).is_none_or(|c| !is_ident(*c)) {
+                    found = true;
+                    break;
+                }
+                from = at + pat.len();
+            }
+            found
+        } else {
+            let pat = format!("{name}(");
+            let mut from = 0;
+            let mut found = false;
+            while let Some(pos) = text[from..].find(&pat) {
+                let at = from + pos;
+                let boundary_ok = at == 0 || {
+                    let prev = text.as_bytes()[at - 1];
+                    !(is_ident(prev) || prev == b'.')
+                };
+                if boundary_ok && !(header.start <= at && at < header.end) {
+                    found = true;
+                    break;
+                }
+                from = at + pat.len();
+            }
+            found
+        };
+        if !used {
+            let what = if kind == "macro" { "宏" } else { "函数" };
+            out.push(Problem {
+                range: name_range,
+                severity: Severity::Warning,
+                message: format!("{what} `{name}` 定义后未被使用"),
+                code: "unused-declaration",
+                fix: None,
+            });
         }
     }
     out
@@ -857,7 +936,13 @@ impl Providers for FreeMarker {
         let Some(offset_at) = offset(&doc.text, at) else {
             return Vec::new();
         };
-        completion_items(&doc.text, offset_at, true)
+        let items = completion_items(&doc.text, offset_at, true);
+        if items.is_empty() {
+            // Template paths and imported-namespace members need the project.
+            cross_file_completions(&doc.path, &doc.text, offset_at)
+        } else {
+            items
+        }
     }
 
     /// Alt+Enter quick fixes for the problems reported by `DiagnosticsProvider`.
@@ -907,7 +992,9 @@ impl Providers for FreeMarker {
 
     /// Go to Declaration (Ctrl+B): jump from a name to its `<#macro>`,
     /// `<#function>`, `<#assign>`, `<#global>` or `<#local>` declaration in
-    /// the same document. Built-ins (`?name`) and directives have no target.
+    /// the same document, from an imported namespace member into the
+    /// importing template, or from a template path to that file. Built-ins
+    /// (`?name`) and directives have no target.
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
         if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
             return Vec::new();
@@ -915,6 +1002,15 @@ impl Providers for FreeMarker {
         let Some(offset_at) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        // Inside a template path literal: jump to the referenced file.
+        for refr in scan_template_refs(&doc.text) {
+            if refr.literal.start + 1 <= offset_at && offset_at <= refr.literal.end.saturating_sub(1) {
+                if let Some((abs, _)) = read_template(&doc.path, &refr.path) {
+                    let origin = Position { line: 0, character: 0 };
+                    return vec![Location { path: abs, range: EditorRange::new(origin, origin) }];
+                }
+            }
+        }
         let Some((start, end)) = word_at(&doc.text, offset_at) else {
             return Vec::new();
         };
@@ -923,6 +1019,24 @@ impl Providers for FreeMarker {
             return Vec::new();
         }
         let name = &doc.text[start..end];
+        // `ns.member` — jump into the imported template.
+        if before.ends_with('.') {
+            let head = &before[..before.len() - 1];
+            if let Some((a_start, a_end)) = word_at(head, head.len()) {
+                let alias = &head[a_start..a_end];
+                if let Some(path) = alias_to_path(&doc.text, alias) {
+                    if let Some((abs, lib_text)) = read_template(&doc.path, &path) {
+                        if let Some((h0, h1)) = find_decl_header(&lib_text, name) {
+                            return vec![Location {
+                                path: abs,
+                                range: EditorRange::new(position(&lib_text, h0), position(&lib_text, h1)),
+                            }];
+                        }
+                    }
+                }
+            }
+            return Vec::new();
+        }
         let Some((header_start, header_end)) = find_decl_header(&doc.text, name) else {
             return Vec::new();
         };
@@ -954,6 +1068,23 @@ impl HoverProvider for FreeMarker {
             let header = doc.text[header_start..header_end].trim();
             let md = format!("**FreeMarker 自定义指令** `<@{word}>`\n\n```ftl\n{header}\n```");
             return Some(Hover::new(md).range(range));
+        }
+        // `ns.macroName` — documentation from the imported template.
+        if before.ends_with('.') {
+            let head = &before[..before.len() - 1];
+            if let Some((a_start, a_end)) = word_at(head, head.len()) {
+                let alias = &head[a_start..a_end];
+                if let Some(path) = alias_to_path(&doc.text, alias) {
+                    if let Some((_, lib_text)) = read_template(&doc.path, &path) {
+                        if let Some((h0, h1)) = find_decl_header(&lib_text, word) {
+                            let header = lib_text[h0..h1].trim();
+                            let md = format!("**FreeMarker 自定义指令** `<@{word}>`\n\n```ftl\n{header}\n```");
+                            return Some(Hover::new(md).range(range));
+                        }
+                    }
+                }
+            }
+            return None;
         }
         None
     }
@@ -1157,7 +1288,45 @@ fn inlay_hints_at(text: &str, range: EditorRange) -> Vec<InlayHint> {
         }
         from = gt + 1;
     }
-    let _ = tags;
+
+    // `</#list>` deep in nesting → hint naming the matching opening tag.
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_of = |at: usize| line_starts.partition_point(|s| *s <= at) - 1;
+    let mut open: Vec<&Tag> = Vec::new();
+    for tag in &tags {
+        if tag.closing {
+            if let Some(pos) = open.iter().rposition(|t| t.name == tag.name) {
+                let open_tag = open.remove(pos);
+                let hint_at = tag.range.end;
+                if (start..=end).contains(&hint_at)
+                    && line_of(open_tag.range.start) != line_of(hint_at)
+                {
+                    let raw = &text[open_tag.range.clone()];
+                    let trimmed = raw.trim();
+                    let label = if trimmed.len() > 40 {
+                        let mut cut = 40;
+                        while !trimmed.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        format!("{}…", &trimmed[..cut])
+                    } else {
+                        trimmed.to_string()
+                    };
+                    out.push(
+                        InlayHint::new(position(text, hint_at), format!(" ← {label}"))
+                            .tooltip(format!("与 `{label}` 配对")),
+                    );
+                }
+            }
+            continue;
+        }
+        let self_closing = text[tag.range.clone()].trim_end().ends_with("/>");
+        if BLOCK_TAGS.contains(&tag.name.as_str()) && !self_closing {
+            open.push(tag);
+        }
+    }
     out
 }
 
@@ -1278,6 +1447,29 @@ impl Injections for FreeMarker {
 }
 
 impl LanguageFeatures for FreeMarker {
+    /// Clickable template paths inside `<#include>` / `<#import>` /
+    /// `<#namespace>` literals.
+    fn document_links(&mut self, doc: &Document) -> Vec<DocumentLink> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        scan_template_refs(&doc.text)
+            .into_iter()
+            .map(|r| {
+                let target = read_template(&doc.path, &r.path)
+                    .map(|(abs, _)| abs)
+                    .unwrap_or_else(|| r.path.clone());
+                DocumentLink {
+                    range: EditorRange::new(
+                        position(&doc.text, r.literal.start),
+                        position(&doc.text, r.literal.end),
+                    ),
+                    target,
+                }
+            })
+            .collect()
+    }
+
     /// Parameter hints for `?builtin(...)` and `<@macro ...>` calls.
     fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
         if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
@@ -2129,6 +2321,232 @@ fn find_decl_header(text: &str, name: &str) -> Option<(usize, usize)> {
     None
 }
 
+// ---- Cross-file navigation (import / include) ------------------------------------
+
+/// A quoted template path inside `<#include "...">` or `<#import "... as ns">`.
+#[derive(Debug, PartialEq)]
+struct TemplateRef {
+    /// Byte range of the quoted literal, including the quotes.
+    literal: Range<usize>,
+    /// The path text without the quotes.
+    path: String,
+    /// `(alias, alias_range)` for `<#import "x" as ns>`.
+    alias: Option<(String, Range<usize>)>,
+}
+
+/// Scan import/include (and namespace) directives for their template paths.
+fn scan_template_refs(text: &str) -> Vec<TemplateRef> {
+    let (tags, comments) = scan_tags(text);
+    let mut out = Vec::new();
+    for tag in tags {
+        if tag.closing || !matches!(tag.name.as_str(), "include" | "import" | "namespace") {
+            continue;
+        }
+        if in_comment(tag.range.start, &comments) {
+            continue;
+        }
+        let Some(arg) = tag.argument else { continue };
+        let raw = &text[arg.clone()];
+        let Some(quote_rel) = raw.find(|c| c == '"' || c == '\'') else { continue };
+        let quote = raw.as_bytes()[quote_rel];
+        let body_start = quote_rel + 1;
+        let Some(close_rel) = raw[body_start..].find(quote as char).map(|p| body_start + p) else {
+            continue;
+        };
+        let literal = (arg.start + quote_rel)..(arg.start + close_rel + 1);
+        let path = raw[body_start..close_rel].to_string();
+        let mut alias = None;
+        if tag.name == "import" {
+            let tail = &raw[close_rel + 1..];
+            if let Some(p) = tail.find("as") {
+                let after = &tail[p + 2..];
+                let lead = after.len() - after.trim_start().len();
+                let after = after.trim_start();
+                let len = after.bytes().take_while(|c| is_ident(*c)).count();
+                if len > 0 {
+                    let start = arg.start + close_rel + 1 + p + 2 + lead;
+                    alias = Some((after[..len].to_string(), start..(start + len)));
+                }
+            }
+        }
+        out.push(TemplateRef { literal, path, alias });
+    }
+    out
+}
+
+/// `alias` → template path from `<#import "path" as alias>`; later imports
+/// shadow earlier ones, so callers should search from the back.
+fn import_map(text: &str) -> Vec<(String, String)> {
+    scan_template_refs(text)
+        .into_iter()
+        .filter_map(|r| r.alias.map(|(a, _)| (a, r.path)))
+        .collect()
+}
+
+/// Directory part of an absolute path (either separator style).
+fn parent_dir(path: &str) -> Option<&str> {
+    path.rfind(['/', '\\']).map(|at| &path[..at])
+}
+
+/// Join a base directory and a template-relative path with `/`.
+fn join_path(dir: &str, rel: &str) -> String {
+    if rel.starts_with('/') {
+        return rel.replace('\\', "/");
+    }
+    format!("{}/{}", dir.trim_end_matches(['/', '\\']), rel.replace('\\', "/"))
+}
+
+/// The open project containing `doc_path`, if any. Needs `project.read`.
+fn project_of(doc_path: &str) -> Option<Project> {
+    openidea_plugin::host::project_of(doc_path)
+}
+
+/// Resolve a template path against the document directory, then the project
+/// root, reading the first candidate that exists. Returns `(path, text)`.
+fn read_template(doc_path: &str, rel: &str) -> Option<(String, String)> {
+    if rel.is_empty() || rel.len() > 512 {
+        return None;
+    }
+    let project = project_of(doc_path)?;
+    let root = project.root().ok();
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(dir) = parent_dir(doc_path) {
+        candidates.push(join_path(dir, rel));
+    }
+    if let Some(root) = &root {
+        candidates.push(join_path(root, rel));
+    }
+    for candidate in candidates {
+        if project.exists(&candidate) == Ok(true) {
+            if let Ok(text) = project.read_file(&candidate) {
+                if text.len() <= MAX_SYNTAX_BYTES {
+                    return Some((candidate, text));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The path `alias` is imported from, if this document imports it.
+fn alias_to_path(text: &str, alias: &str) -> Option<String> {
+    import_map(text).into_iter().rev().find(|(a, _)| a == alias).map(|(_, p)| p)
+}
+
+/// Completion items for template paths inside `<#include>` / `<#import>`.
+fn template_path_items(doc_path: &str, prefix: &str) -> Vec<CompletionItem> {
+    let Some(project) = project_of(doc_path) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = Vec::new();
+    for glob in ["**/*.ftl", "**/*.ftlh", "**/*.ftl.html"] {
+        if let Ok(list) = project.find_files(glob, 50) {
+            files.extend(list);
+        }
+    }
+    files.sort();
+    files.dedup();
+    let base = parent_dir(doc_path).map(|d| format!("{}/", d.trim_end_matches(['/', '\\'])));
+    files
+        .into_iter()
+        .filter(|f| {
+            let tail = base.as_deref().and_then(|b| f.strip_prefix(b)).unwrap_or(f);
+            tail.starts_with(prefix)
+        })
+        .map(|f| {
+            let tail = base.as_deref().and_then(|b| f.strip_prefix(b)).unwrap_or(&f);
+            let mut item = CompletionItem::new(tail, CompletionKind::File);
+            item.detail = Some(f.clone());
+            item.insert_text = tail.to_string();
+            item
+        })
+        .collect()
+}
+
+/// Completion items for the macros and functions of another template.
+fn lib_completion_items(lib_text: &str) -> Vec<CompletionItem> {
+    let (tags, _) = scan_tags(lib_text);
+    let mut out: Vec<CompletionItem> = Vec::new();
+    for tag in tags {
+        if tag.closing || !matches!(tag.name.as_str(), "macro" | "function") {
+            continue;
+        }
+        let Some(arg) = tag.argument else { continue };
+        let raw = lib_text[arg.clone()].trim_start();
+        let (name, rest) = match raw.find(|c: char| c.is_whitespace() || c == '(') {
+            Some(at) => (&raw[..at], raw[at..].trim()),
+            None => (raw, ""),
+        };
+        if name.is_empty() || !name.bytes().all(is_ident) {
+            continue;
+        }
+        let kind = if tag.name == "macro" { CompletionKind::Method } else { CompletionKind::Function };
+        let detail = if rest.is_empty() {
+            format!("<@{}>", name)
+        } else if rest.starts_with('(') {
+            format!("<@{}{}", name, rest)
+        } else {
+            format!("<@{}({})>", name, rest.replace(' ', ""))
+        };
+        if out.iter().any(|i| i.label == name) {
+            continue;
+        }
+        let mut item = CompletionItem::new(name, kind);
+        item.detail = Some(detail);
+        out.push(item);
+    }
+    out
+}
+
+/// Cross-file completions: template paths inside include/import literals and
+/// members of an imported namespace (`<@ns.` / `${ns.`). Empty when the
+/// context is not cross-file or the project is unavailable.
+fn cross_file_completions(doc_path: &str, text: &str, offset_at: usize) -> Vec<CompletionItem> {
+    if offset_at > text.len() {
+        return Vec::new();
+    }
+    // Inside (or right after the open quote of) a template path literal.
+    let b = text.as_bytes();
+    if let Some(quote_pos) = (0..offset_at.min(b.len())).rev().find(|&i| b[i] == b'"' || b[i] == b'\'') {
+        // The quote opens a path when the enclosing directive is include/import.
+        let head = &text[..quote_pos];
+        let directive_at = head
+            .rfind("<#include")
+            .into_iter()
+            .chain(head.rfind("<#import"))
+            .chain(head.rfind("<#namespace"))
+            .max();
+        if let Some(at) = directive_at {
+            if !text[at..quote_pos].contains('>') {
+                let prefix = &text[quote_pos + 1..offset_at];
+                return template_path_items(doc_path, prefix);
+            }
+        }
+    }
+    // `<@ns.` / `${ns.` — members of an imported namespace.
+    let before = &text[..offset_at];
+    if before.ends_with('.') {
+        let head = &before[..before.len() - 1];
+        if let Some((a_start, a_end)) = word_at(head, head.len()) {
+            let alias = &head[a_start..a_end];
+            if let Some(path) = alias_to_path(text, alias) {
+                if let Some((_, lib_text)) = read_template(doc_path, &path) {
+                    let typed = {
+                        let s = (0..offset_at).rev().take_while(|&i| is_ident(b[i])).count();
+                        let at = offset_at - s;
+                        &text[at..offset_at]
+                    };
+                    return lib_completion_items(&lib_text)
+                        .into_iter()
+                        .filter(|i| i.label.starts_with(typed))
+                        .collect();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn directive_doc(name: &str) -> Option<&'static str> {
     let base = name.strip_prefix("end").unwrap_or(name);
     Some(match base {
@@ -2249,7 +2667,40 @@ impl InlayHints for FreeMarker {
     }
 }
 
-openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, diagnostics, language_features, injections, inlay_hints);
+impl SemanticTokens for FreeMarker {
+    /// Fine-grained token colouring from the hand-written lexer, merged with
+    /// the theme's TextMate grammar (semantic wins where they overlap).
+    fn semantic_tokens(&mut self, doc: &Document) -> Vec<SemanticToken> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        lex(&doc.text)
+            .into_iter()
+            .filter_map(|t| {
+                let kind = match t.kind {
+                    Highlight::Tag | Highlight::Keyword => TokenKind::Keyword,
+                    Highlight::Comment => TokenKind::Comment,
+                    Highlight::String => TokenKind::String,
+                    Highlight::Number => TokenKind::Number,
+                    Highlight::Variable => TokenKind::Variable,
+                    Highlight::FunctionCall => TokenKind::Function,
+                    Highlight::Operator => TokenKind::Operator,
+                    _ => return None,
+                };
+                Some(SemanticToken::new(
+                    EditorRange::new(
+                        position(&doc.text, t.range.start),
+                        position(&doc.text, t.range.end),
+                    ),
+                    kind,
+                ))
+            })
+            .take(65_536)
+            .collect()
+    }
+}
+
+openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, diagnostics, language_features, injections, inlay_hints, semantic_tokens);
 
 #[cfg(test)]
 mod tests {
@@ -2534,7 +2985,8 @@ mod tests {
     #[test]
     fn diagnostics_ignore_comments_and_known_code() {
         assert!(diags("<#-- <#if x> ${a?nope} -->").is_empty());
-        assert!(diags("<#macro box>\nhi\n</#macro>\n${user.name?upper_case}").is_empty());
+        // A used macro and known built-ins stay clean.
+        assert!(diags("<#macro box>\nhi\n</#macro>\n<@box/>\n${user.name?upper_case}").is_empty());
     }
 
     #[test]
@@ -2688,10 +3140,15 @@ mod tests {
 
     #[test]
     fn fuzz_random_and_multibyte_text_never_panics() {
+        // Cross-file code paths consult the host; a mock with no projects
+        // makes every lookup return None instead of panicking.
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
         let mut state = 0x9E37_79B9u64;
         let fragments: &[&str] = &[
             "<#if x>", "</#if>", "<#list", ">", "${", "}", "<@m/>", "?", "?upp",
             "<#--", "-->", "\"", "'", "\\", " ", "\n", "烫", "你好", "😀", "<script>", "</script>",
+            "<#include \"", "<#import \"", "\" as ns>", "ns.", "<#macro m>", "</#macro>", "<#assign a = 1",
+            "?eval", "</#list>",
         ];
         for _ in 0..300 {
             let mut text = String::new();
@@ -2708,6 +3165,8 @@ mod tests {
             let _ = p.injections(&doc(&text));
             let _ = p.inlay_hints(&doc(&text), EditorRange::new(Position { line: 0, character: 0 }, position(&text, text.len())));
             let _ = p.format(&doc(&text), None, two_spaces());
+            let _ = p.document_links(&doc(&text));
+            let _ = SemanticTokens::semantic_tokens(&mut p, &doc(&text));
             for (i, _) in text.char_indices() {
                 let pos = position(&text, i);
                 let _ = p.completion(&doc(&text), pos, None);
@@ -2718,5 +3177,170 @@ mod tests {
             }
         }
 
+    // ---- Cross-file navigation ----------------------------------------------
+
+    #[test]
+    fn scans_template_refs() {
+        let text = r#"<#include "common/head.ftl">
+<#import  "lib/util.ftl"  as  util >
+<#-- <#include "skipped.ftl"> -->
+<#import "a.ftl" as x>
+<#import "b.ftl" as x>"#;
+        let refs = scan_template_refs(text);
+        assert_eq!(refs.len(), 4, "{refs:?}");
+        assert_eq!(refs[0].path, "common/head.ftl");
+        assert!(refs[0].alias.is_none());
+        let (alias, arange) = refs[1].alias.clone().unwrap();
+        assert_eq!(alias, "util");
+        assert_eq!(&text[arange.clone()], "util");
+        // Comments are skipped; later imports shadow earlier ones.
+        assert_eq!(alias_to_path(text, "x").as_deref(), Some("b.ftl"));
+        assert_eq!(alias_to_path(text, "util").as_deref(), Some("lib/util.ftl"));
+        assert!(alias_to_path(text, "nope").is_none());
+        assert!(alias_to_path(text, "skipped.ftl").is_none());
+    }
+
+    #[test]
+    fn template_refs_handle_quotes_and_multibyte() {
+        let text = "<#include '单引号.ftl'>\n<#import \"未闭合.ftl as x>\n<#include>\n烫<#include \"好.ftl\">";
+        let refs = scan_template_refs(text);
+        let paths: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["单引号.ftl", "好.ftl"], "{refs:?}");
+    }
+
+    #[test]
+    fn path_helpers() {
+        assert_eq!(parent_dir("C:/proj/a/t.ftl"), Some("C:/proj/a"));
+        assert_eq!(parent_dir("C:\\proj\\t.ftl"), Some("C:\\proj"));
+        assert_eq!(parent_dir("t.ftl"), None);
+        assert_eq!(join_path("C:/proj", "sub/x.ftl"), "C:/proj/sub/x.ftl");
+        assert_eq!(join_path("C:/proj/", "x.ftl"), "C:/proj/x.ftl");
+        assert_eq!(join_path("C:/proj", "/abs/x.ftl"), "/abs/x.ftl");
+        assert_eq!(join_path("C:/proj", "a\\b.ftl"), "C:/proj/a/b.ftl");
+    }
+
+    #[test]
+    fn lib_completion_lists_macros_and_functions() {
+        let lib = "<#macro box(w, h)>…</#macro>\n<#function fmt(v)><#return v></#function>\n<#assign cfg = 1>\n<#macro box(w, h)>dup</#macro>";
+        let items = lib_completion_items(lib);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["box", "fmt"], "{items:?}");
+        assert_eq!(items[0].detail.as_deref(), Some("<@box(w,h)>"));
+        assert_eq!(items[1].detail.as_deref(), Some("<@fmt(v)>"));
+    }
+
+    #[test]
+    fn diagnostics_unused_macro_and_function() {
+        let text = "<#macro unusedM(a)>x</#macro>\n<#macro usedM>y</#macro>\n<@usedM/>\n<#function unusedF(v)>x</#function>\n${usedF(1)}";
+        let p = problems(text);
+        let unused: Vec<&Problem> = p.iter().filter(|x| x.code == "unused-declaration").collect();
+        assert_eq!(unused.len(), 2, "{p:?}");
+        assert!(unused.iter().any(|x| x.message.contains("宏") && x.message.contains("unusedM")));
+        assert!(unused.iter().any(|x| x.message.contains("函数") && x.message.contains("unusedF")));
+    }
+
+    #[test]
+    fn diagnostics_function_boundary_does_not_count_header() {
+        // `fmt(` inside the header must not count as a use.
+        let text = "<#function fmt(v)><#return fmt(v)></#function>";
+        let p = problems(text);
+        // Recursion inside the body IS a use; nothing reported.
+        assert!(!p.iter().any(|x| x.code == "unused-declaration"), "{p:?}");
+        // No call at all → reported.
+        let text = "<#function fmt(v)><#return 1></#function>";
+        let p = problems(text);
+        assert!(p.iter().any(|x| x.code == "unused-declaration"), "{p:?}");
+    }
+
+    #[test]
+    fn diagnostics_unsafe_builtins() {
+        for (expr, code) in [("${x?eval}", "unsafe-builtin"), ("${x?new}", "unsafe-builtin"), ("${x?interpret}", "unsafe-builtin")] {
+            let p = problems(expr);
+            assert!(p.iter().any(|x| x.code == code), "{expr}: {p:?}");
+        }
+        let p = problems("${x?upper_case}");
+        assert!(!p.iter().any(|x| x.code == "unsafe-builtin"));
+    }
+
+    #[test]
+    fn diagnostics_assign_inside_macro_offers_local_fix() {
+        let text = "<#macro m>\n<#assign x = 1>\n</#macro>";
+        let p = problems(text);
+        let hit = p.iter().find(|x| x.code == "assign-in-macro").expect("{p:?}");
+        assert_eq!(hit.severity, Severity::Warning);
+        assert_eq!(&text[hit.range.clone()], "assign");
+        let Some(Fix::Replace { range, text: fix }) = &hit.fix else { panic!("no fix") };
+        assert_eq!(&text[range.clone()], "assign");
+        assert_eq!(fix, "local");
+        // Top-level assign is fine.
+        let p = problems("<#assign x = 1>");
+        assert!(!p.iter().any(|x| x.code == "assign-in-macro"), "{p:?}");
+    }
+
+    #[test]
+    fn inlay_end_tags_name_their_opening_directive() {
+        let text = "<#if user.active>\n<#list xs as x>\n${x}\n</#list>\n</#if>\n</#if>";
+        let full = EditorRange::new(Position { line: 0, character: 0 }, position(text, text.len()));
+        let hints = inlay_hints_at(text, full);
+        // Two end tags on separate lines get hints; single-line pairs don't.
+        let labels: Vec<&str> = hints.iter().map(|h| h.label.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("<#list")), "{hints:?}");
+        assert!(labels.iter().any(|l| l.contains("<#if")), "{hints:?}");
+        // Requested range limits: only hints whose position is inside.
+        let line1 = EditorRange::new(Position { line: 1, character: 0 }, Position { line: 1, character: 1 });
+        assert!(inlay_hints_at(text, line1).is_empty(), "{hints:?}");
+        // Same-line open/close gets no hint.
+        let text = "<#if x>hi</#if>";
+        let full = EditorRange::new(Position { line: 0, character: 0 }, position(text, text.len()));
+        assert!(inlay_hints_at(text, full).is_empty());
+    }
+
+    #[test]
+    fn inlay_end_tags_truncate_long_labels_safely() {
+        let text = "<#if 用户.名字 = \"很长的中文内容用于测试截断逻辑是否安全不炸\">x\ny</#if>";
+        let full = EditorRange::new(Position { line: 0, character: 0 }, position(text, text.len()));
+        let hints = inlay_hints_at(text, full);
+        if let Some(h) = hints.first() {
+            assert!(h.label.len() <= 50, "{}", h.label);
+        }
+    }
+
+    #[test]
+    fn semantic_tokens_map_lex_kinds() {
+        let text = "<#if x>\n${name?upper_case}\n</#if>";
+        let mut p = FreeMarker;
+        let tokens = SemanticTokens::semantic_tokens(&mut p, &doc(text));
+        assert!(!tokens.is_empty());
+        // Directive delimiters and names are keywords.
+        let first = &tokens[0];
+        assert_eq!(first.kind, TokenKind::Keyword);
+        assert_eq!(first.range.start.line, 0);
+        assert_eq!(first.range.start.character, 0);
+        // String literals inside tags.
+        let text = "<#include \"a.ftl\">";
+        let tokens = SemanticTokens::semantic_tokens(&mut p, &doc(text));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::String), "{tokens:?}");
+        // Built-ins after `?` are functions.
+        let text = "${n?upper_case}";
+        let tokens = SemanticTokens::semantic_tokens(&mut p, &doc(text));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Function), "{tokens:?}");
+        // Interpolation variables.
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Variable), "{tokens:?}");
+    }
+
+    #[test]
+    fn definition_inside_import_literal_targets_other_file() {
+        // Without a matching project the lookup returns nothing (no panic).
+        let text = "<#import \"lib/util.ftl\" as u>\n<@u.box/>";
+        let mut p = FreeMarker;
+        let at = position(text, text.find("util").unwrap() + 2);
+        assert!(p.definition(&doc(text), at).is_empty());
+        // Same-document declarations still resolve.
+        let text = "<#macro box>…</#macro>\n<@bo>";
+        let at = position(text, text.find("bo>").unwrap() + 1);
+        let targets = p.definition(&doc(text), at);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].path, "C:/proj/t.ftl");
+    }
 }
 }
