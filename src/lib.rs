@@ -10,12 +10,14 @@
 
 use std::ops::Range;
 
+use openidea_plugin::diagnostics::DiagnosticsProvider;
 use openidea_plugin::hover::{Hover, HoverProvider};
-use openidea_plugin::language_features::{FormatOptions, Highlight as DocHighlight, LanguageFeatures};
-use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::inlay_hints::{InlayHint, InlayHints, InlayKind};
+use openidea_plugin::language_features::{FormatOptions, Highlight as DocHighlight, Injection, Injections, LanguageFeatures, Parameter, ParameterLabel, Signature, SignatureHelp};
+use openidea_plugin::providers::{CodeAction, CompletionItem, CompletionKind, Document, Providers};
 use openidea_plugin::syntax::{Fold, FoldKind, Highlight, Symbol, SymbolKind, SyntaxProvider, Token};
 use openidea_plugin::text::{offset, position};
-use openidea_plugin::{Error, Invocation, Location, Plugin, Position, Range as EditorRange, TextEdit};
+use openidea_plugin::{Diagnostic, Error, Invocation, Location, Plugin, Position, Range as EditorRange, Severity, TextEdit};
 
 const MAX_SYNTAX_BYTES: usize = 256 << 10;
 const MAX_SYNTAX_TOKENS: usize = 16_384;
@@ -79,6 +81,7 @@ impl<'a> TokenBuilder<'a> {
 struct Tag {
     name: String,
     range: Range<usize>,
+    name_range: Range<usize>,
     argument: Option<Range<usize>>,
     closing: bool,
 }
@@ -147,6 +150,7 @@ fn scan_tags(text: &str) -> (Vec<Tag>, Vec<Range<usize>>) {
             tags.push(Tag {
                 name,
                 range: i..(body_end + 1).min(b.len()),
+                name_range: name_start..j,
                 argument,
                 closing,
             });
@@ -386,7 +390,311 @@ impl Plugin for FreeMarker {
     }
 }
 
-#[derive(PartialEq)]
+// ---- Diagnostics and quick fixes -------------------------------------------------
+
+/// Directives that open a block which must be closed with `</#name>`.
+const BLOCK_TAGS: &[&str] = &[
+    "if", "list", "macro", "function", "compress", "attempt", "switch", "escape", "noparse", "items",
+];
+/// Branch directives that only make sense inside a specific open block.
+const BRANCH_TAGS: &[&str] = &["else", "elseif", "case", "default", "recover"];
+
+#[derive(Clone, Debug)]
+enum Fix {
+    InsertText { text: String, at: usize },
+    Remove { range: Range<usize> },
+    Replace { range: Range<usize>, text: String },
+}
+
+#[derive(Clone, Debug)]
+struct Problem {
+    range: Range<usize>,
+    severity: Severity,
+    message: String,
+    code: &'static str,
+    fix: Option<Fix>,
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Closest candidate within a small edit distance, or `None` for a clear typo.
+fn nearest<'a>(name: &str, candidates: &'a [&str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .map(|c| (*c, levenshtein(name, c)))
+        .filter(|(_, d)| *d > 0 && *d <= 2)
+        .min_by_key(|(_, d)| *d)
+        .map(|(c, _)| c)
+}
+
+#[derive(Clone, Debug)]
+struct Interp {
+    range: Range<usize>,
+    body: Range<usize>,
+    closed: bool,
+}
+
+/// Find `${...}` / `#{...}` expressions with brace-depth and string awareness.
+/// Only ASCII marker bytes are inspected, so multi-byte UTF-8 is never sliced
+/// at a non-boundary.
+fn scan_interpolations(text: &str) -> Vec<Interp> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let is_open = (b[i] == b'$' || b[i] == b'#') && b[i + 1] == b'{';
+        if !is_open {
+            i += 1;
+            continue;
+        }
+        let body_start = i + 2;
+        let mut j = body_start;
+        let mut depth = 1u32;
+        let mut quote = 0u8;
+        let mut closed = false;
+        while j < b.len() {
+            let c = b[j];
+            if quote != 0 {
+                if c == b'\\' {
+                    j = (j + 2).min(b.len());
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+                j += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = c;
+                j += 1;
+                continue;
+            }
+            if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let body_end = if closed { j.saturating_sub(1) } else { j };
+        out.push(Interp {
+            range: i..j.min(b.len()),
+            body: body_start..body_end.max(body_start).min(b.len()),
+            closed,
+        });
+        i = j.max(i + 2);
+    }
+    out
+}
+
+fn in_comment(at: usize, comments: &[Range<usize>]) -> bool {
+    comments.iter().any(|c| at >= c.start && at < c.end)
+}
+
+/// Collect all structural problems in a document. Returns byte ranges so the
+/// same result can feed both diagnostics and quick fixes.
+fn problems(text: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    if text.len() > MAX_SYNTAX_BYTES {
+        return out;
+    }
+    let (tags, comments) = scan_tags(text);
+    let mut stack: Vec<(&str, Range<usize>)> = Vec::new();
+    let mut declarations: Vec<String> = Vec::new();
+
+    for tag in &tags {
+        if in_comment(tag.range.start, &comments) {
+            continue;
+        }
+        let name = tag.name.as_str();
+        if !tag.closing {
+            if !name.is_empty() && !DIRECTIVES.contains(&name) {
+                let suggestion = nearest(name, DIRECTIVES);
+                let mut message = format!("未知的 FreeMarker 指令 `<#{name}>`");
+                if let Some(s) = suggestion {
+                    message.push_str(&format!("，是否输入了 `<#{s}>`？"));
+                }
+                out.push(Problem {
+                    range: tag.name_range.clone(),
+                    severity: Severity::Warning,
+                    message,
+                    code: "unknown-directive",
+                    fix: suggestion.map(|s| Fix::Replace {
+                        range: tag.name_range.clone(),
+                        text: s.to_string(),
+                    }),
+                });
+            }
+            if BLOCK_TAGS.contains(&name) {
+                stack.push((name, tag.range.clone()));
+            }
+            if BRANCH_TAGS.contains(&name) {
+                let owner = if name == "case" || name == "default" { "switch" } else { "if" };
+                if !stack.iter().any(|(open, _)| *open == owner) {
+                    out.push(Problem {
+                        range: tag.name_range.clone(),
+                        severity: Severity::Error,
+                        message: format!("`<#{name}>` 不在 `<#{owner}>` 块内"),
+                        code: "branch-outside-block",
+                        fix: None,
+                    });
+                }
+            }
+            if matches!(name, "macro" | "function") {
+                if let Some(arg) = &tag.argument {
+                    let decl = text[arg.clone()].trim_start().split_whitespace().next().unwrap_or("");
+                    if !decl.is_empty() {
+                        if declarations.iter().any(|d| d == decl) {
+                            out.push(Problem {
+                                range: arg.clone(),
+                                severity: Severity::Warning,
+                                message: format!("重复定义 `{decl}`"),
+                                code: "duplicate-declaration",
+                                fix: None,
+                            });
+                        } else {
+                            declarations.push(decl.to_string());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(pos) = stack.iter().rposition(|(open, _)| *open == name) {
+            stack.truncate(pos);
+            continue;
+        }
+        out.push(Problem {
+            range: tag.range.clone(),
+            severity: Severity::Error,
+            message: format!("多余的结束标签 `</#{name}>`"),
+            code: "unexpected-close",
+            fix: Some(Fix::Remove { range: tag.range.clone() }),
+        });
+    }
+
+    let insert_at = text.trim_end().len();
+    for (name, range) in stack {
+        out.push(Problem {
+            range,
+            severity: Severity::Error,
+            message: format!("`<#{name}>` 未闭合，缺少 `</#{name}>`"),
+            code: "unclosed-block",
+            fix: Some(Fix::InsertText {
+                text: format!("\n</#{name}>"),
+                at: insert_at,
+            }),
+        });
+    }
+
+    for interp in scan_interpolations(text) {
+        if in_comment(interp.range.start, &comments) {
+            continue;
+        }
+        if !interp.closed {
+            out.push(Problem {
+                range: interp.range.clone(),
+                severity: Severity::Error,
+                message: "插值表达式缺少 `}`".into(),
+                code: "unclosed-interpolation",
+                fix: Some(Fix::InsertText { text: "}".into(), at: interp.range.end }),
+            });
+            continue;
+        }
+        let body = &text[interp.body.clone()];
+        let bb = body.as_bytes();
+        let mut i = 0;
+        let mut quote = 0u8;
+        while i < bb.len() {
+            let c = bb[i];
+            if quote != 0 {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+                i += 1;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                quote = c;
+                i += 1;
+                continue;
+            }
+            if c == b'?' && i + 1 < bb.len() && bb[i + 1].is_ascii_alphabetic() {
+                let s = i + 1;
+                let mut e = s;
+                while e < bb.len() && is_ident(bb[e]) {
+                    e += 1;
+                }
+                let word = &body[s..e];
+                if !BUILTINS.contains(&word) {
+                    let suggestion = nearest(word, BUILTINS);
+                    let abs = interp.body.start + s..interp.body.start + e;
+                    let mut message = format!("未知的内建函数 `?{word}`");
+                    if let Some(x) = suggestion {
+                        message.push_str(&format!("，是否输入了 `?{x}`？"));
+                    }
+                    out.push(Problem {
+                        range: abs.clone(),
+                        severity: Severity::Warning,
+                        message,
+                        code: "unknown-builtin",
+                        fix: suggestion.map(|x| Fix::Replace { range: abs, text: x.to_string() }),
+                    });
+                }
+                i = e;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+impl DiagnosticsProvider for FreeMarker {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        if doc.language != "freemarker" {
+            return Vec::new();
+        }
+        problems(&doc.text)
+            .into_iter()
+            .map(|p| {
+                Diagnostic::new(
+                    EditorRange::new(position(&doc.text, p.range.start), position(&doc.text, p.range.end)),
+                    p.severity,
+                    p.message,
+                )
+                .code(p.code)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, PartialEq)]
 enum Slot {
     Directive,
     Builtin,
@@ -404,20 +712,27 @@ fn slot_at(text: &str, start: usize) -> Slot {
         }
     }
 
-    let last_directive = before.rfind("<#");
-    let last_close = before.rfind('>');
-    if let Some(at) = last_directive {
+    // Both `<#name` and `</#name` open a directive completion; pick the
+    // nearest of the two so `</#` is not mistaken for a plain `<#`.
+    let open = before.rfind("<#").map(|at| (at, 2usize));
+    let close = before.rfind("</#").map(|at| (at, 3usize));
+    if let Some((at, marker_len)) = open.into_iter().chain(close).max_by_key(|(at, _)| *at) {
+        let last_close = before.rfind('>');
         if last_close.is_none_or(|c| c < at) {
-            let tail = &text[at + 2..start];
-            let tail = tail.strip_prefix('/').unwrap_or(tail);
+            let tail = &text[at + marker_len..start];
             if tail.bytes().all(is_ident) {
                 return Slot::Directive;
             }
         }
     }
 
-    if text[start..].bytes().take_while(|&c| c == b'}').count() > 0 && before.contains("${") {
-        return Slot::Plain;
+    // Inside an interpolation (`${...}` / `#{...}`) the plain keyword and
+    // declared-variable candidates apply. Check containment rather than a
+    // fragile look-ahead for `}`.
+    for interp in scan_interpolations(text) {
+        if start > interp.range.start && start <= interp.range.end {
+            return Slot::Plain;
+        }
     }
     Slot::None
 }
@@ -439,24 +754,73 @@ fn completion_items(text: &str, offset_at: usize, with_snippets: bool) -> Vec<Co
         return Vec::new();
     }
 
+    let prefix = &text[start..offset_at];
+    let closing = text[..start].ends_with("</#");
     let mut items = Vec::new();
     match slot {
         Slot::Directive => {
-            for name in DIRECTIVES {
-                let mut item = CompletionItem::new(*name, CompletionKind::Keyword);
-                item.replace = Some(replace);
-                items.push(item);
-            }
-            for (label, body) in SNIPPETS {
-                let mut item = CompletionItem::new(*label, CompletionKind::Snippet);
-                item.snippet = true;
-                item.insert_text = (*body).to_string();
-                item.replace = Some(replace);
-                items.push(item);
+            if closing {
+                // After `</#` only block-closing directives make sense.
+                for name in BLOCK_TAGS {
+                    if !name.starts_with(prefix) {
+                        continue;
+                    }
+                    let mut item = CompletionItem::new(*name, CompletionKind::Keyword);
+                    item.replace = Some(replace);
+                    items.push(item);
+                }
+            } else {
+                for name in DIRECTIVES {
+                    if !name.starts_with(prefix) || name.starts_with("end") {
+                        continue;
+                    }
+                    let mut item = CompletionItem::new(*name, CompletionKind::Keyword);
+                    item.replace = Some(replace);
+                    items.push(item);
+                }
+                for (label, body) in SNIPPETS {
+                    if !label.starts_with(prefix) {
+                        continue;
+                    }
+                    let mut item = CompletionItem::new(*label, CompletionKind::Snippet);
+                    item.snippet = true;
+                    item.insert_text = (*body).to_string();
+                    item.replace = Some(replace);
+                    items.push(item);
+                }
+                // Directives that are only valid as branches, filtered by the
+                // block currently open at the caret.
+                let (tags, _) = scan_tags(text);
+                let open: Vec<&str> = tags
+                    .iter()
+                    .filter(|t| !t.closing && t.range.start < start)
+                    .map(|t| t.name.as_str())
+                    .collect();
+                if open.iter().any(|n| *n == "if") {
+                    for name in ["else", "elseif"] {
+                        if name.starts_with(prefix) && !items.iter().any(|i: &CompletionItem| i.label == name) {
+                            let mut item = CompletionItem::new(name, CompletionKind::Keyword);
+                            item.replace = Some(replace);
+                            items.push(item);
+                        }
+                    }
+                }
+                if open.iter().any(|n| *n == "switch") {
+                    for name in ["case", "default"] {
+                        if name.starts_with(prefix) && !items.iter().any(|i: &CompletionItem| i.label == name) {
+                            let mut item = CompletionItem::new(name, CompletionKind::Keyword);
+                            item.replace = Some(replace);
+                            items.push(item);
+                        }
+                    }
+                }
             }
         }
         Slot::Builtin => {
             for name in BUILTINS {
+                if !name.starts_with(prefix) {
+                    continue;
+                }
                 let mut item = CompletionItem::new(*name, CompletionKind::Function);
                 item.replace = Some(replace);
                 items.push(item);
@@ -464,7 +828,18 @@ fn completion_items(text: &str, offset_at: usize, with_snippets: bool) -> Vec<Co
         }
         Slot::Plain => {
             for word in KEYWORDS {
+                if !word.starts_with(prefix) {
+                    continue;
+                }
                 let mut item = CompletionItem::new(*word, CompletionKind::Keyword);
+                item.replace = Some(replace);
+                items.push(item);
+            }
+            for name in declared_names(text) {
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                let mut item = CompletionItem::new(&name, CompletionKind::Variable);
                 item.replace = Some(replace);
                 items.push(item);
             }
@@ -483,6 +858,51 @@ impl Providers for FreeMarker {
             return Vec::new();
         };
         completion_items(&doc.text, offset_at, true)
+    }
+
+    /// Alt+Enter quick fixes for the problems reported by `DiagnosticsProvider`.
+    /// Only problems overlapping the current selection/caret are offered.
+    fn code_actions(&mut self, doc: &Document, selection: EditorRange) -> Vec<CodeAction> {
+        if doc.language != "freemarker" {
+            return Vec::new();
+        }
+        let Some(sel_start) = offset(&doc.text, selection.start) else {
+            return Vec::new();
+        };
+        let Some(sel_end) = offset(&doc.text, selection.end) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for problem in problems(&doc.text) {
+            let Some(fix) = problem.fix else {
+                continue;
+            };
+            if problem.range.end < sel_start || problem.range.start > sel_end {
+                continue;
+            }
+            let edit = match fix {
+                Fix::InsertText { text, at } => TextEdit {
+                    range: EditorRange::new(position(&doc.text, at), position(&doc.text, at)),
+                    text,
+                },
+                Fix::Remove { range } => TextEdit {
+                    range: EditorRange::new(position(&doc.text, range.start), position(&doc.text, range.end)),
+                    text: String::new(),
+                },
+                Fix::Replace { range, text } => TextEdit {
+                    range: EditorRange::new(position(&doc.text, range.start), position(&doc.text, range.end)),
+                    text,
+                },
+            };
+            out.push(CodeAction {
+                title: format!("FreeMarker: {}", problem.message),
+                kind: Some("quickfix".into()),
+                preferred: true,
+                edits: vec![(doc.path.clone(), vec![edit])],
+                data: None,
+            });
+        }
+        out
     }
 
     /// Go to Declaration (Ctrl+B): jump from a name to its `<#macro>`,
@@ -539,7 +959,375 @@ impl HoverProvider for FreeMarker {
     }
 }
 
+// ---- Context-aware completion helpers, signatures and inlay hints -----------------
+
+/// Names declared in the document, for completions inside interpolations.
+fn declared_names(text: &str) -> Vec<String> {
+    let (tags, _) = scan_tags(text);
+    let mut out = Vec::new();
+    for tag in tags {
+        if tag.closing {
+            continue;
+        }
+        if !matches!(tag.name.as_str(), "macro" | "function" | "assign" | "global" | "local") {
+            continue;
+        }
+        let Some(arg) = tag.argument else { continue; };
+        let raw = &text[arg];
+        let name = raw.trim_start().split(|c: char| c.is_whitespace() || c == '=' || c == '(').next().unwrap_or("");
+        if name.is_empty() || !name.bytes().all(is_ident) {
+            continue;
+        }
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Common built-in function signatures: `(name, parameters)`.
+const BUILTIN_SIGNATURES: &[(&str, &[&str])] = &[
+    ("replace", &["old", "new"]),
+    ("substring", &["start", "end"]),
+    ("split", &["separator"]),
+    ("join", &["separator"]),
+    ("seq_index_of", &["value"]),
+    ("seq_contains", &["value"]),
+    ("index_of", &["substring"]),
+    ("matches", &["regex"]),
+    ("chunk", &["size"]),
+    ("round", &["minimum", "maximum", "roundingMode"]),
+    ("word_wrap", &["width"]),
+    ("default", &["value"]),
+];
+
+/// Extract formal parameter names from `<#macro name(a, b) ...>` / `<#function ...>`.
+fn macro_parameters(text: &str, name: &str) -> Option<Vec<String>> {
+    let (header_start, header_end) = find_decl_header(text, name)?;
+    let header = &text[header_start..header_end];
+    let open = header.find('(')?;
+    let close = header[open + 1..].find(')').map(|p| open + 1 + p)?;
+    let params = header[open + 1..close]
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let _ = header_end;
+    Some(params)
+}
+
+/// Build signature help for `?builtin(...)` or `<@macro ...>` at the caret.
+fn signature_help_at(text: &str, offset_at: usize) -> Option<SignatureHelp> {
+    let before = &text[..offset_at];
+    let (start, end, params, label, docs): (usize, usize, Vec<String>, String, Option<String>) =
+        if let Some(q) = before.rfind('?') {
+            let tail = &text[q + 1..];
+            let name_len = tail.bytes().take_while(|c| is_ident(*c)).count();
+            if name_len == 0 {
+                return None;
+            }
+            let name = &tail[..name_len];
+            let (_, params) = BUILTIN_SIGNATURES.iter().find(|(n, _)| *n == name)?;
+            let open = q + 1 + name_len;
+            if text.as_bytes().get(open) != Some(&b'(') {
+                return None;
+            }
+            let close = text[open + 1..].find(')').map(|p| open + 1 + p).unwrap_or(text.len());
+            if offset_at > close {
+                return None;
+            }
+            (
+                open + 1,
+                close,
+                params.iter().map(|p| (*p).to_string()).collect(),
+                format!("?{name}({})", params.join(", ")),
+                None,
+            )
+        } else if let Some(at) = before.rfind("<@") {
+            let tail = &text[at + 2..];
+            let name_len = tail.bytes().take_while(|c| is_ident(*c)).count();
+            if name_len == 0 {
+                return None;
+            }
+            let name = &tail[..name_len];
+            let params = macro_parameters(text, name)?;
+            let open = at + 2 + name_len;
+            let close = text[open..].find('>').map(|p| open + p).unwrap_or(text.len());
+            if offset_at > close {
+                return None;
+            }
+            (
+                open,
+                close,
+                params.clone(),
+                format!("<@{name}({})>", params.join(", ")),
+                Some(format!("在 `{}` 中定义的自定义指令", find_decl_header(text, name).map_or("本文件", |_| "本文件"))),
+            )
+        } else {
+            return None;
+        };
+
+    let active = text[start..offset_at.min(end)].bytes().filter(|c| *c == b',').count() as u32;
+    Some(SignatureHelp {
+        signatures: vec![Signature {
+            label,
+            documentation: docs,
+            parameters: params
+                .into_iter()
+                .map(|p| Parameter {
+                    label: ParameterLabel::Text(p),
+                    documentation: None,
+                })
+                .collect(),
+        }],
+        active_signature: 0,
+        active_parameter: active.min(usize::MAX as u32),
+    })
+}
+
+/// Inlay hints: show the source list of a loop variable and the formal name
+/// for positional macro arguments.
+fn inlay_hints_at(text: &str, range: EditorRange) -> Vec<InlayHint> {
+    let mut out = Vec::new();
+    let start = offset(text, range.start).unwrap_or(0);
+    let end = offset(text, range.end).unwrap_or(text.len());
+
+    // `<#list xs as item>` → hint `xs` after `item`.
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("<#list") {
+        let at = from + pos;
+        let after = at + 6;
+        let Some(gt) = text[after..].find('>').map(|p| after + p) else { break; };
+        let body = &text[after..gt];
+        if let Some(as_at) = body.find(" as ") {
+            let names = body[as_at + 4..].trim();
+            let source = body[..as_at].trim();
+            let name = names.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() && !source.is_empty() {
+                let hint_at = after + as_at + 4 + names.find(name).unwrap_or(0) + name.len();
+                if (start..=end).contains(&hint_at) {
+                    out.push(
+                        InlayHint::new(position(text, hint_at), format!(" ← {source}"))
+                            .tooltip(format!("来自 `{source}`")),
+                    );
+                }
+            }
+        }
+        from = gt + 1;
+    }
+
+    // `<@macro 1, 2/>` → hint parameter names before positional arguments.
+    let (tags, _) = scan_tags(text);
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("<@") {
+        let at = from + pos;
+        let tail = &text[at + 2..];
+        let name_len = tail.bytes().take_while(|c| is_ident(*c)).count();
+        if name_len == 0 {
+            from = at + 2;
+            continue;
+        }
+        let name = &tail[..name_len];
+        let Some(params) = macro_parameters(text, name) else {
+            from = at + 2 + name_len;
+            continue;
+        };
+        let args_start = at + 2 + name_len;
+        let gt = text[args_start..].find('>').map(|p| args_start + p).unwrap_or(text.len());
+        let args = &text[args_start..gt];
+        for (idx, arg) in args.split(',').enumerate() {
+            if idx >= params.len() || arg.trim().is_empty() || arg.contains('=') {
+                continue;
+            }
+            let lead = arg.len() - arg.trim_start().len();
+            let hint_at = args_start + arg[..lead].len();
+            if (start..=end).contains(&hint_at) {
+                out.push(
+                    InlayHint::new(position(text, hint_at), format!("{}: ", params[idx]))
+                        .kind(InlayKind::Parameter),
+                );
+            }
+        }
+        from = gt + 1;
+    }
+    let _ = tags;
+    out
+}
+
+// ---- Selection ranges and embedded-language injections --------------------------
+
+/// Find the smallest FTL block whose range contains `at`.
+fn enclosing_block(text: &str, at: usize) -> Option<Range<usize>> {
+    let (tags, _) = scan_tags(text);
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut best: Option<(usize, usize, usize)> = None;
+    for tag in &tags {
+        if tag.closing {
+            if let Some(pos) = stack.iter().rposition(|(name, _)| name == &tag.name) {
+                let (_, start) = stack.remove(pos);
+                if start <= at && at <= tag.range.end {
+                    let span = tag.range.end - start;
+                    if best.as_ref().is_none_or(|(s, _, _)| span < *s) {
+                        best = Some((span, start, tag.range.end));
+                    }
+                }
+            }
+        } else if BLOCK_TAGS.contains(&tag.name.as_str()) {
+            stack.push((tag.name.clone(), tag.range.start));
+        }
+    }
+    best.map(|(_, start, end)| start..end)
+}
+
+/// Find an HTML element whose open/close tags surround `at`; only ASCII tag
+/// names are parsed, so slicing never happens inside a multi-byte character.
+fn html_tag_range(text: &str, at: usize) -> Option<Range<usize>> {
+    let b = text.as_bytes();
+    let mut last_open: Option<(usize, usize, String)> = None;
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] != b'<' || i > at {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        if b.get(j) == Some(&b'/') || b.get(j) == Some(&b'!') {
+            i += 1;
+            continue;
+        }
+        let name_start = j;
+        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-') {
+            j += 1;
+        }
+        if j == name_start {
+            i += 1;
+            continue;
+        }
+        let name = text[name_start..j].to_ascii_lowercase();
+        let gt = text[j..].find('>').map(|p| j + p)?;
+        if b.get(gt.saturating_sub(1)) == Some(&b'/') {
+            i = gt + 1;
+            continue;
+        }
+        if gt <= at {
+            last_open = Some((i, gt + 1, name));
+        }
+        i = gt + 1;
+    }
+    let (open_start, open_end, name) = last_open?;
+    if name.starts_with('#') || DIRECTIVES.contains(&name.as_str()) {
+        return None;
+    }
+    let close = format!("</{name}>");
+    let close_at = text[open_end..].find(&close).map(|p| open_end + p);
+    match close_at {
+        Some(c) => Some(open_start..(c + close.len()).min(text.len())),
+        None => Some(open_start..open_end),
+    }
+}
+
+/// Ranges of `<script>` / `<style>` element bodies for syntax injection.
+fn embedded_ranges(text: &str, tag: &str, comments: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    while from + open.len() <= text.len() {
+        let Some(rel) = text[from..].find(&open) else { break; };
+        let at = from + rel;
+        let after = at + open.len();
+        let boundary = text.as_bytes().get(after).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>');
+        let Some(gt_rel) = text[after..].find('>') else { break; };
+        let gt = after + gt_rel;
+        let self_closing = gt > 0 && text.as_bytes()[gt - 1] == b'/';
+        if boundary && !self_closing && !in_comment(at, comments) {
+            let close_at = text[gt + 1..].find(&close).map(|p| gt + 1 + p);
+            if let Some(c) = close_at {
+                out.push((gt + 1)..c);
+            }
+        }
+        from = gt + 1;
+    }
+    out
+}
+
+impl Injections for FreeMarker {
+    fn injections(&mut self, doc: &Document) -> Vec<Injection> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        let (_, comments) = scan_tags(&doc.text);
+        let mut out = Vec::new();
+        for (tag, language) in [("script", "javascript"), ("style", "css")] {
+            for range in embedded_ranges(&doc.text, tag, &comments) {
+                out.push(Injection {
+                    range: EditorRange::new(position(&doc.text, range.start), position(&doc.text, range.end)),
+                    language: language.into(),
+                });
+            }
+        }
+        out
+    }
+}
+
 impl LanguageFeatures for FreeMarker {
+    /// Parameter hints for `?builtin(...)` and `<@macro ...>` calls.
+    fn signature_help(&mut self, doc: &Document, at: Position) -> Option<SignatureHelp> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return None;
+        }
+        signature_help_at(&doc.text, offset(&doc.text, at)?)
+    }
+
+    /// Expand selection (Ctrl+W) from the identifier outwards: word →
+    /// interpolation / FTL tag → enclosing directive block → HTML element.
+    fn selection_ranges(&mut self, doc: &Document, at: Position) -> Vec<EditorRange> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        let Some(off) = offset(&doc.text, at) else {
+            return Vec::new();
+        };
+        let text = &doc.text;
+        let mut ranges: Vec<EditorRange> = Vec::new();
+        let mut push = |range: Range<usize>| {
+            if range.start < range.end && range.end <= text.len() {
+                ranges.push(EditorRange::new(position(text, range.start), position(text, range.end)));
+            }
+        };
+        if let Some((start, end)) = word_at(text, off) {
+            push(start..end);
+        }
+        for interp in scan_interpolations(text) {
+            if off >= interp.range.start && off <= interp.range.end {
+                push(interp.range.clone());
+                break;
+            }
+        }
+        let (tags, _) = scan_tags(text);
+        for tag in &tags {
+            if off >= tag.range.start && off <= tag.range.end {
+                push(tag.range.clone());
+                break;
+            }
+        }
+        if let Some(range) = enclosing_block(text, off) {
+            push(range);
+        }
+        if let Some(range) = html_tag_range(text, off) {
+            push(range);
+        }
+        ranges.dedup_by_key(|r| (r.start.line, r.start.character, r.end.line, r.end.character));
+        ranges
+    }
+
     /// Highlight every whole-word occurrence of the identifier at the caret
     /// in the same document (Ctrl+Shift+F7), like an LSP's documentHighlights.
     fn document_highlights(&mut self, doc: &Document, at: Position) -> Vec<DocHighlight> {
@@ -591,8 +1379,17 @@ impl LanguageFeatures for FreeMarker {
         if doc.language != "freemarker" {
             return Ok(Vec::new());
         }
-        if doc.text.len() > 256 << 10 {
-            return Err(Error::Invalid("FreeMarker 文档超过 256 KiB，无法格式化".into()));
+        // Large documents: fall back to selection-only formatting instead of
+        // refusing outright; the selection itself stays within the safe cap.
+        if doc.text.len() > MAX_SYNTAX_BYTES {
+            let within_cap = range.is_some_and(|r| {
+                let a = offset(&doc.text, r.start).unwrap_or(0);
+                let b = offset(&doc.text, r.end).unwrap_or(doc.text.len());
+                b.saturating_sub(a) <= MAX_SYNTAX_BYTES
+            });
+            if !within_cap {
+                return Err(Error::Invalid("FreeMarker 文档超过 256 KiB：请选中一段后格式化".into()));
+            }
         }
         Ok(format_edits(&doc.text, range, &options))
     }
@@ -1175,9 +1972,66 @@ fn format_unit(options: &FormatOptions) -> String {
 
 /// Format the whole document (or the selected lines) in the Prettier style of
 /// prettier-plugin-freemarker. Output uses `\n` line endings.
+/// Lines inside `<pre>` / `<textarea>` keep their exact bytes (whitespace is
+/// significant there). We swap them for short unique placeholders so the
+/// formatter cannot re-indent or reflow them, then restore them verbatim.
+fn protect_verbatim_lines(raw: &[&str]) -> (Vec<String>, Vec<Option<String>>) {
+    let mut placeholders = Vec::with_capacity(raw.len());
+    let mut saved: Vec<Option<String>> = vec![None; raw.len()];
+    let mut close_tag: Option<String> = None;
+    for (idx, line) in raw.iter().enumerate() {
+        if let Some(close) = &close_tag {
+            placeholders.push(format!("FMVERBATIM{idx}"));
+            saved[idx] = Some((*line).to_string());
+            if line.to_ascii_lowercase().contains(close) {
+                close_tag = None;
+            }
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("<pre") && !lower.contains("</pre>") {
+            close_tag = Some("</pre>".to_string());
+            placeholders.push(format!("FMVERBATIM{idx}"));
+            saved[idx] = Some((*line).to_string());
+        } else if lower.contains("<textarea") && !lower.contains("</textarea>") {
+            close_tag = Some("</textarea>".to_string());
+            placeholders.push(format!("FMVERBATIM{idx}"));
+            saved[idx] = Some((*line).to_string());
+        } else {
+            placeholders.push((*line).to_string());
+        }
+    }
+    (placeholders, saved)
+}
+
+fn restore_verbatim_lines(out: String, saved: &[Option<String>], base: usize) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(out.len());
+    for (row, line) in out.split('\n').enumerate() {
+        if let Some(rest) = line.trim().strip_prefix("FMVERBATIM") {
+            if let Ok(idx) = rest.parse::<usize>() {
+                if let Some(Some(original)) = saved.get(base + idx) {
+                    if row > 0 {
+                        result.push('\n');
+                    }
+                    result.push_str(original);
+                    continue;
+                }
+            }
+        }
+        if row > 0 {
+            result.push('\n');
+        }
+        let _ = write!(result, "{line}");
+    }
+    result
+}
+
 fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions) -> Vec<TextEdit> {
     let unit = format_unit(options);
-    let raw: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let original: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let (protected_raw, saved) = protect_verbatim_lines(&original);
+    let raw: Vec<&str> = protected_raw.iter().map(String::as_str).collect();
     let n = raw.len();
 
     let (l0, l1) = match range {
@@ -1206,6 +2060,7 @@ fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions)
         let logical = build_logical_lines(&raw, PRINT_WIDTH);
         let mut state = FmtState::default();
         let out = format_logical(&logical, &unit, &mut state).join("\n");
+        let out = restore_verbatim_lines(out, &saved, 0);
         (0usize, text.len(), out)
     } else {
         // Run the formatter over the prefix to get the nesting state at l0.
@@ -1214,6 +2069,7 @@ fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions)
         let _ = format_logical(&prefix, &unit, &mut state);
         let slice = build_logical_lines(&raw[l0..=l1], PRINT_WIDTH);
         let out = format_logical(&slice, &unit, &mut state).join("\n");
+        let out = restore_verbatim_lines(out, &saved, l0);
         let start = starts[l0];
         if l1 + 1 < n {
             (start, starts[l1 + 1], format!("{out}\n"))
@@ -1384,7 +2240,16 @@ fn builtin_doc(name: &str) -> Option<&'static str> {
     })
 }
 
-openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, language_features);
+impl InlayHints for FreeMarker {
+    fn inlay_hints(&mut self, doc: &Document, range: EditorRange) -> Vec<InlayHint> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        inlay_hints_at(&doc.text, range)
+    }
+}
+
+openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, diagnostics, language_features, injections, inlay_hints);
 
 #[cfg(test)]
 mod tests {
@@ -1427,10 +2292,10 @@ mod tests {
 
     #[test]
     fn completion_directives() {
-        let text = "<#if";
+        let text = "<#i";
         let items = completion_items(text, text.len(), true);
-        assert!(items.iter().any(|i| i.label == "if"));
-        assert!(items.iter().any(|i| i.label == "list"));
+        assert!(items.iter().any(|i| i.label == "if"), "{items:?}");
+        assert!(items.iter().all(|i| i.label.starts_with("i")));
         assert!(items.iter().any(|i| i.snippet));
     }
 
@@ -1617,4 +2482,241 @@ mod tests {
         assert_eq!(edits[0].text, "<#if x>\n\t<p>a</p>\n</#if>");
     }
 
+
+    fn diags(text: &str) -> Vec<String> {
+        let mut p = FreeMarker;
+        p.diagnostics(&doc(text)).into_iter().map(|d| d.message).collect()
+    }
+
+    fn fixes(text: &str) -> Vec<CodeAction> {
+        let mut p = FreeMarker;
+        let end = position(text, text.len());
+        p.code_actions(&doc(text), EditorRange::new(Position { line: 0, character: 0 }, end))
+    }
+
+    #[test]
+    fn diagnostics_detect_unclosed_block_and_fix_it() {
+        let text = "<#if x>\n<p>hi</p>";
+        let d = diags(text);
+        assert!(d.iter().any(|m| m.contains("未闭合") && m.contains("</#if>")), "{d:?}");
+        let f = fixes(text);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].edits[0].1[0].text, "\n</#if>");
+    }
+
+    #[test]
+    fn diagnostics_detect_stray_close_and_offers_removal() {
+        let text = "hello\n</#if>";
+        assert!(diags(text).iter().any(|m| m.contains("多余的结束标签")));
+        let f = fixes(text);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].edits[0].1[0].text.is_empty());
+        assert_eq!(f[0].edits[0].1[0].range.start.line, 1);
+    }
+
+    #[test]
+    fn diagnostics_detect_branch_outside_block() {
+        assert!(diags("<#else>").iter().any(|m| m.contains("不在 `<#if>` 块内")));
+        assert!(diags("<#case 1>").iter().any(|m| m.contains("`<#switch>`")));
+        assert!(diags("<#if x><#else></#if>").is_empty());
+    }
+
+    #[test]
+    fn diagnostics_suggest_directive_and_builtin_typos() {
+        let d = diags("<#iff x>${a?uppercase}");
+        assert!(d.iter().any(|m| m.contains("未知的 FreeMarker 指令") && m.contains("`<#if>`")), "{d:?}");
+        assert!(d.iter().any(|m| m.contains("未知的内建函数") && m.contains("`?upper_case`")), "{d:?}");
+        let f = fixes("<#iff x>");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].edits[0].1[0].text, "if");
+    }
+
+    #[test]
+    fn diagnostics_ignore_comments_and_known_code() {
+        assert!(diags("<#-- <#if x> ${a?nope} -->").is_empty());
+        assert!(diags("<#macro box>\nhi\n</#macro>\n${user.name?upper_case}").is_empty());
+    }
+
+    #[test]
+    fn diagnostics_unclosed_interpolation_and_duplicate_declaration() {
+        assert!(diags("${user.name").iter().any(|m| m.contains("插值表达式缺少")));
+        assert!(diags("<#macro box></#macro>\n<#macro box></#macro>")
+            .iter()
+            .any(|m| m.contains("重复定义")));
+    }
+
+    #[test]
+    fn selection_ranges_expand_from_word_to_block() {
+        let text = "<#if user>\n  ${user.name}\n</#if>";
+        let at = text.rfind("user").unwrap();
+        let mut p = FreeMarker;
+        let ranges = p.selection_ranges(&doc(text), position(text, at));
+        assert!(ranges.len() >= 3, "{ranges:?}");
+        assert_eq!(ranges[0].start.character, ranges[0].end.character - 4);
+        assert!(ranges.iter().any(|r| r.start.line == 1 && r.end.line == 1 && r.start.character == 2), "{ranges:?}");
+        assert_eq!(ranges.last().unwrap().start.line, 0);
+        assert_eq!(ranges.last().unwrap().end.line, 2);
+    }
+
+    #[test]
+    fn selection_ranges_include_html_element() {
+        let text = "<div class=\"x\">hello</div>";
+        let at = text.find("hello").unwrap();
+        let mut p = FreeMarker;
+        let ranges = p.selection_ranges(&doc(text), position(text, at));
+        assert!(ranges.len() >= 2, "{ranges:?}");
+        let last = ranges.last().unwrap();
+        assert_eq!(last.start.character, 0);
+        assert_eq!(last.end.character, text.len() as u32);
+    }
+
+    #[test]
+    fn injections_cover_script_and_style_bodies() {
+        let text = "<#if x>\n<script>\nlet a=1;\n</script>\n<style>\np{color:red}\n</style>\n</#if>";
+        let mut p = FreeMarker;
+        let found = p.injections(&doc(text));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].language, "javascript");
+        assert_eq!(found[1].language, "css");
+        assert_eq!(found[0].range.start.line, 1);
+        assert_eq!(found[1].range.start.line, 4);
+    }
+
+    #[test]
+    fn injections_ignore_commented_out_tags() {
+        let text = "<#-- <script>let a=1;</script> -->";
+        let mut p = FreeMarker;
+        assert!(p.injections(&doc(text)).is_empty());
+    }
+    #[test]
+    fn completion_is_context_filtered() {
+        let text = "<#i";
+        let items = completion_items(text, text.len(), true);
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|i| i.label.starts_with("i")), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+        assert!(items.iter().all(|i| !i.label.starts_with("end")));
+
+        let text = "<#if x></#";
+        let items = completion_items(text, text.len(), true);
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|i| BLOCK_TAGS.contains(&i.label.as_str())), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+
+        let text = "${obj?upp}";
+        let at = text.find("upp").unwrap() + 3;
+        let items = completion_items(text, at, true);
+        assert!(!items.is_empty());
+        assert!(items.iter().all(|i| i.label.starts_with("upp")));
+    }
+
+    #[test]
+    fn completion_offers_declared_variables_and_branches() {
+        let text = "<#assign total = 1>\n<#if x>\n${tot}\n</#if>";
+        let at = text.find("${tot}").unwrap() + 5;
+        let items = completion_items(text, at, true);
+        assert!(items.iter().any(|i| i.label == "total"), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+
+        let text = "<#if x><#el";
+        let items = completion_items(text, text.len(), true);
+        assert!(items.iter().any(|i| i.label == "else"));
+        assert!(items.iter().any(|i| i.label == "elseif"));
+        assert!(!items.iter().any(|i| i.label == "case"));
+    }
+
+    #[test]
+    fn signature_help_for_builtin_and_macro() {
+        let text = "${s?replace(a, b)}";
+        let at = text.find("b,").unwrap_or(text.len() - 3) + 1;
+        let help = signature_help_at(text, at).unwrap();
+        assert!(help.signatures[0].label.contains("?replace"));
+        assert_eq!(help.signatures[0].parameters.len(), 2);
+
+        let text = "<#macro box(w, h)>hi</#macro>\n<@box 1, 2/>";
+        let at = text.rfind("2/").unwrap();
+        let help = signature_help_at(text, at).unwrap();
+        assert!(help.signatures[0].label.contains("<@box"));
+        assert_eq!(help.signatures[0].parameters.len(), 2);
+    }
+
+    #[test]
+    fn inlay_hints_show_loop_source_and_macro_params() {
+        let text = "<#list users as user>${user}</#list>\n<#macro box(w, h)>x</#macro>\n<@box 1, 2/>";
+        let range = EditorRange::new(Position { line: 0, character: 0 }, position(text, text.len()));
+        let mut p = FreeMarker;
+        let hints = p.inlay_hints(&doc(text), range);
+        assert!(hints.iter().any(|h| h.label.contains("users")), "{hints:?}");
+        assert!(hints.iter().any(|h| h.label == "w: "), "{hints:?}");
+        assert!(hints.iter().any(|h| h.label == "h: "), "{hints:?}");
+    }
+
+    #[test]
+    fn formatting_preserves_pre_and_textarea_whitespace() {
+        let text = "<div>\n<pre>\n    keep   spaces\n</pre>\n<p>x</p>\n</div>";
+        let edits = format_edits(text, None, &two_spaces());
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("    keep   spaces"), "{:?}", edits[0].text);
+        assert!(edits[0].text.contains("  <p>x</p>"));
+    }
+
+    #[test]
+    fn formatting_supports_prettier_two_space_preset() {
+        let text = "<#if x>\n<p>a</p>\n</#if>";
+        let edits = format_edits(text, None, &two_spaces());
+        assert_eq!(edits[0].text, "<#if x>\n  <p>a</p>\n</#if>");
+        let four = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: true });
+        assert_eq!(four[0].text, "<#if x>\n    <p>a</p>\n</#if>");
+    }
+
+    #[test]
+    fn large_document_allows_selection_formatting() {
+        let mut text = String::new();
+        for i in 0..20000 {
+            text.push_str(&format!("<p>line {i}</p>\n"));
+        }
+        text.push_str("<#if x>\n<p>bad</p>\n</#if>");
+        assert!(text.len() > MAX_SYNTAX_BYTES);
+        let last_line = (text.lines().count() - 1) as u32;
+        let range = EditorRange::new(
+            Position { line: last_line - 2, character: 0 },
+            Position { line: last_line, character: 0 },
+        );
+        let mut p = FreeMarker;
+        let edits = p.format(&doc(&text), Some(range), two_spaces()).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("  <p>bad</p>"));
+        assert!(p.format(&doc(&text), None, two_spaces()).is_err());
+    }
+
+    #[test]
+    fn fuzz_random_and_multibyte_text_never_panics() {
+        let mut state = 0x9E37_79B9u64;
+        let fragments: &[&str] = &[
+            "<#if x>", "</#if>", "<#list", ">", "${", "}", "<@m/>", "?", "?upp",
+            "<#--", "-->", "\"", "'", "\\", " ", "\n", "烫", "你好", "😀", "<script>", "</script>",
+        ];
+        for _ in 0..300 {
+            let mut text = String::new();
+            for _ in 0..20 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = (state >> 33) as usize % fragments.len();
+                text.push_str(fragments[idx]);
+            }
+            let mut p = FreeMarker;
+            let _ = p.highlights("freemarker", &text);
+            let _ = p.outline("freemarker", &text);
+            let _ = SyntaxProvider::folding(&mut p, "freemarker", &text);
+            let _ = p.diagnostics(&doc(&text));
+            let _ = p.injections(&doc(&text));
+            let _ = p.inlay_hints(&doc(&text), EditorRange::new(Position { line: 0, character: 0 }, position(&text, text.len())));
+            let _ = p.format(&doc(&text), None, two_spaces());
+            for (i, _) in text.char_indices() {
+                let pos = position(&text, i);
+                let _ = p.completion(&doc(&text), pos, None);
+                let _ = p.hover(&doc(&text), pos);
+                let _ = p.definition(&doc(&text), pos);
+                let _ = p.document_highlights(&doc(&text), pos);
+                let _ = p.selection_ranges(&doc(&text), pos);
+            }
+        }
+
+}
 }

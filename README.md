@@ -21,7 +21,17 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
   - honors the editor's formatter indent options (the language definition sets 4-space indentation by default); output uses `\n` line endings like Prettier.
   - Whole file (Reformat Code) or the selected lines (selection uses the nesting state of the lines above it).
 
-No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Other LSP-only actions (Rename, Find Usages across files, inspections) still show that hint — expected.
+### 0.2.0 additions
+
+- **Diagnostics (squiggles)**: unclosed or mismatched directive blocks, stray `</#...>`, `<#else>`/`<#case>` outside their block, unterminated `${...}`, unknown directives/built-ins (with "did you mean" suggestions) and duplicate macro/function declarations.
+- **Quick fixes (Alt+Enter)**: insert the missing closing tag, remove a stray closing tag, close an interpolation, or apply a spelling suggestion.
+- **Context-aware completion**: candidates are filtered by prefix and context (`</#` only closes blocks, branches only inside `if`/`switch`); interpolation completion includes declared variables. `signature-help` shows parameters for `?builtin(...)` and `<@macro ...>`.
+- **Ctrl+W selection ranges**: word → interpolation/tag → directive block → HTML element.
+- **Embedded languages**: `<script>` and `<style>` bodies are injected as JavaScript/CSS for highlighting.
+- **Inlay hints**: loop variables show their source list; positional macro arguments show the formal parameter name.
+- **Formatting refinements**: 2-space and 4-space presets (default 4), `<pre>`/`<textarea>` whitespace preserved verbatim, and selection-only formatting for documents over 256 KiB.
+
+No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Rename and cross-file Find Usages are still LSP-only operations; the plugin API has no provider for them.
 
 ## Installation
 
