@@ -1,0 +1,13 @@
+{
+  "properties": {
+    "printWidth": {
+      "type": "integer",
+      "title": "格式化行宽",
+      "description": "Reformat Code 把逻辑行折行的最大列数（80 为 Prettier 默认值）",
+      "minimum": 40,
+      "maximum": 200,
+      "step": 1,
+      "default": 80
+    }
+  }
+}

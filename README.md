@@ -45,7 +45,19 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
   - `<#assign>` inside a macro/function suggests `<#local>` with a one-click quick fix (`assign-in-macro`).
 - **End-tag inlay hints**: a closing `</#if>` / `</#list>` deep in nesting shows a hint naming its matching opening directive.
 
-No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Rename is still an LSP-only operation (the plugin API has no provider for it); cross-file navigation is provided natively through the `project.read` capability described below.
+No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Cross-file navigation is provided natively through the `project.read` capability described below.
+
+### 0.4.0 additions
+
+- **Rename (Ctrl+R / Shift+F6, plugin API 1.21)**:
+  - a macro, function or assignment declared in the document — renames every whole-word occurrence in the document;
+  - an import alias — renames the `<#import ... as alias>` directive and every `alias.` member use;
+  - a namespace member `ns.macroName` — renames the declaration and its call sites inside the imported template, plus every `ns.member` use in the importing document (other importers of the same library are not touched yet).
+- **File actions**: on a `<#macro name ...>` header, "提取宏到独立文件" creates `macros/<name>.ftl` with the block and replaces it with `<#import "macros/<name>.ftl">` — an alias-less import merges into the current namespace, so every `<@name>` call site keeps working unchanged.
+- **More diagnostics**: calls to undefined macros (with "did you mean" suggestions), unknown namespaces `<@ns.name>`, macro calls with missing required or unknown parameters, and unused `<#import>` aliases (quick fix removes the directive). Macros defined in `<#include>`d templates are correctly treated as known (include shares the namespace).
+- **Diagnostic suppression**: a `<#-- freemarker-ignore -->` comment suppresses the problems of its own line and the next one.
+- **Configurable formatter line width**: Settings › Plugins › FreeMarker › 格式化行宽 (`printWidth`, 40–200, default 80 = Prettier's default).
+- **New snippets**: `<#compress>`, `<#attempt>`/`<#recover>`, `<#escape>`, `<#items>`, `<#sep>`, `<#nested>`, `<#global>`, `<#local>`.
 
 ## Installation
 
@@ -54,7 +66,7 @@ No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA
 
 ## Requirements
 
-- OpenIDEA with plugin API `^1.14` (SDK v0.1.50).
+- OpenIDEA with plugin API `^1.21` (0.4.0 uses the rename provider; formatting settings need the plugin settings API).
 - For building: Rust via rustup, with the `wasm32-wasip2` target.
 
 ## Install the plugin tool (once)

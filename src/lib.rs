@@ -55,6 +55,14 @@ const SNIPPETS: &[(&str, &str)] = &[
     ("import", "<#import \"${1:lib.ftl}\" as ${2:ns}>"),
     ("comment", "<#-- $0 -->"),
     ("interp", "${${1:expression}}"),
+    ("compress", "<#compress>\n    $0\n</#compress>"),
+    ("attempt", "<#attempt>\n    $0\n<#recover>\n    \n</#attempt>"),
+    ("escape", "<#escape x as x?html>\n    $0\n</#escape>"),
+    ("items", "<#items as ${1:item}>\n    $0\n</#items>"),
+    ("sep", "<#sep>${1:separator}</#sep>"),
+    ("nested", "<#nested>"),
+    ("global", "<#global ${1:name} = ${2:value}>"),
+    ("local", "<#local ${1:name} = ${2:value}>"),
 ];
 
 #[derive(Default)]
@@ -514,6 +522,214 @@ fn in_comment(at: usize, comments: &[Range<usize>]) -> bool {
 
 /// Collect all structural problems in a document. Returns byte ranges so the
 /// same result can feed both diagnostics and quick fixes.
+/// A macro call site `<@name ...>` outside comments: the (possibly
+/// namespaced) name, its byte range, and the argument range when present.
+struct MacroCall {
+    /// Macro name; `ns` prefix of `<@ns.name>` calls, if any.
+    ns: Option<String>,
+    name: String,
+    name_range: Range<usize>,
+    arg: Option<Range<usize>>,
+}
+
+/// Scan macro call sites `<@name ...>` / `<@ns.name ...>` outside comments.
+fn macro_calls(text: &str, comments: &[Range<usize>]) -> Vec<MacroCall> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find("<@") {
+        let at = from + pos;
+        from = at + 2;
+        // The name starts right after `<@` and ends at a non-identifier.
+        let first = match b.get(at + 2) {
+            Some(c) if is_ident(*c) && !c.is_ascii_digit() => at + 2,
+            _ => continue,
+        };
+        let mut end = first;
+        while end < b.len() && is_ident(b[end]) {
+            end += 1;
+        }
+        // `ns.name`: the member follows a dot.
+        let (ns, name, name_start) = if b.get(end) == Some(&b'.') {
+            let mut member = end + 1;
+            while member < b.len() && is_ident(b[member]) {
+                member += 1;
+            }
+            if member == end + 1 {
+                continue;
+            }
+            (
+                Some(text[first..end].to_string()),
+                text[end + 1..member].to_string(),
+                end + 1,
+            )
+        } else {
+            (None, text[first..end].to_string(), first)
+        };
+        let name_range = name_start..name_start + name.len();
+        if in_comment(at, comments) {
+            continue;
+        }
+        // The argument spans to the matching `>` at nesting depth 0.
+        let mut depth = 0i32;
+        let mut quote = 0u8;
+        let mut j = name_range.end;
+        while j < b.len() {
+            let c = b[j];
+            if quote != 0 {
+                if c == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+                j += 1;
+                continue;
+            }
+            match c {
+                b'"' | b'\'' => quote = c,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'>' if depth <= 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let arg_end = j.min(b.len());
+        let arg = if arg_end > name_range.end {
+            Some(name_range.end..arg_end)
+        } else {
+            None
+        };
+        out.push(MacroCall { ns, name, name_range, arg });
+    }
+    out
+}
+
+/// Parameters of a `<#macro name ...>` declaration header: `(required,
+/// optional)` names. Handles both `<#macro m(a, b = 1)>` and `<#macro m a b>`.
+fn macro_params_decl(header: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let after_name = match header.find(name).map(|p| p + name.len()) {
+        Some(p) => &header[p..],
+        None => return (Vec::new(), Vec::new()),
+    };
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    let mut push = |token: &str| {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        let param = token.split('=').next().unwrap_or("").trim().to_string();
+        if param.is_empty() || !param.bytes().all(is_ident) {
+            return;
+        }
+        if token.contains('=') {
+            optional.push(param);
+        } else {
+            required.push(param);
+        }
+    };
+    if let Some(open) = after_name.find('(') {
+        let close = after_name[open + 1..].find(')').map(|p| open + 1 + p).unwrap_or(after_name.len());
+        // Split on top-level commas only (defaults may hold nested parens).
+        let body = &after_name[open + 1..close];
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let bb = body.as_bytes();
+        for (i, &c) in bb.iter().enumerate() {
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        push(&body[start..]);
+    } else {
+        for token in after_name.split_whitespace() {
+            // The closing `>` rides on the last token (`<#macro m a b>`).
+            let token = token.split('>').next().unwrap_or(token);
+            push(token);
+        }
+    }
+    (required, optional)
+}
+
+/// Named arguments of a macro call body: `(name, name_range)` pairs. String
+/// literals and nested expressions are skipped; `==` comparisons are not
+/// arguments.
+fn call_attrs(text: &str, arg: Range<usize>) -> Vec<(String, Range<usize>)> {
+    let body = &text[arg.clone()];
+    let bb = body.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    let mut i = 0;
+    while i < bb.len() {
+        let c = bb[i];
+        if quote != 0 {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && is_ident(c) && (i == 0 || !is_ident(bb[i - 1])) => {
+                let s = i;
+                let mut e = i;
+                while e < bb.len() && is_ident(bb[e]) {
+                    e += 1;
+                }
+                // `name=` (not `==`, not `name =` of a comparison expression —
+                // assignment position is what counts).
+                let mut j = e;
+                while j < bb.len() && bb[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bb.get(j) == Some(&b'=') && bb.get(j + 1) != Some(&b'=') {
+                    out.push((body[s..e].to_string(), arg.start + s..arg.start + e));
+                }
+                i = e;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Line index of a byte offset.
+fn line_index(text: &str, at: usize) -> usize {
+    text[..at].bytes().filter(|&b| b == b'\n').count()
+}
+
+/// Lines carrying a `freemarker-ignore` comment suppress problems on that
+/// line and the next one: `(first_line, last_line)` inclusive pairs.
+fn ignore_line_pairs(text: &str, comments: &[Range<usize>]) -> Vec<(usize, usize)> {
+    comments
+        .iter()
+        .filter(|c| text[c.start..c.end].contains("freemarker-ignore"))
+        .map(|c| {
+            let line = line_index(text, c.start);
+            (line, line + 1)
+        })
+        .collect()
+}
+
 fn problems(text: &str) -> Vec<Problem> {
     let mut out = Vec::new();
     if text.len() > MAX_SYNTAX_BYTES {
@@ -628,6 +844,116 @@ fn problems(text: &str) -> Vec<Problem> {
                 at: insert_at,
             }),
         });
+    }
+
+    // Imports with an alias that is never used as `alias.` are dead weight;
+    // the fix removes the whole directive.
+    for refr in scan_template_refs(text) {
+        let Some((alias, alias_range)) = refr.alias else { continue };
+        let pat = format!("{alias}.");
+        let mut used = false;
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(&pat) {
+            let at = from + pos;
+            if !in_comment(at, &comments) && !(refr.tag.start <= at && at < refr.tag.end) {
+                used = true;
+                break;
+            }
+            from = at + pat.len();
+        }
+        if !used {
+            out.push(Problem {
+                range: alias_range,
+                severity: Severity::Warning,
+                message: format!("`<#import>` 的命名空间 `{alias}` 未被使用"),
+                code: "unused-import",
+                fix: Some(Fix::Remove { range: refr.tag.clone() }),
+            });
+        }
+    }
+
+    // Macro call sites: unknown macros and namespaces.
+    let declared_refs: Vec<&str> = declarations.iter().map(String::as_str).collect();
+    let calls = macro_calls(text, &comments);
+    for call in &calls {
+        if let Some(ns) = &call.ns {
+            // `<@ns.name>` where `ns` was never imported.
+            let imports = import_map(text);
+            let known = imports.iter().any(|(a, _)| a == ns);
+            if !known {
+                let imported: Vec<&str> = imports.iter().map(|(a, _)| a.as_str()).collect();
+                let suggestion = nearest(ns, &imported).map(str::to_string);
+                let mut message = format!("命名空间 `{ns}` 未通过 `<#import>` 导入");
+                if let Some(s) = &suggestion {
+                    message.push_str(&format!("，是否想使用 `{s}`？"));
+                }
+                let ns_range = call.name_range.start.saturating_sub(ns.len() + 1)..call.name_range.start;
+                out.push(Problem {
+                    range: ns_range.start..call.name_range.end,
+                    severity: Severity::Error,
+                    message,
+                    code: "unknown-namespace",
+                    fix: suggestion.map(|s| Fix::Replace { range: ns_range, text: s }),
+                });
+            }
+            continue;
+        }
+        if find_decl_header(text, &call.name).is_some() {
+            continue;
+        }
+        let suggestion = nearest(&call.name, &declared_refs).map(str::to_string);
+        let mut message = format!("调用了未定义的宏 `<@{}>`", call.name);
+        if let Some(s) = &suggestion {
+            message.push_str(&format!("，是否想调用 `<@{s}>`？"));
+        }
+        out.push(Problem {
+            range: call.name_range.clone(),
+            severity: Severity::Error,
+            message,
+            code: "unknown-macro-call",
+            fix: suggestion.map(|s| Fix::Replace { range: call.name_range.clone(), text: s }),
+        });
+    }
+
+    // Parameter checks for calls of macros declared in this document: unknown
+    // call parameters and missing required ones.
+    for call in &calls {
+        if call.ns.is_some() {
+            continue; // namespaced members are validated in their own template
+        }
+        let Some(arg) = &call.arg else { continue };
+        let Some((h0, h1)) = find_decl_header(text, &call.name) else { continue };
+        let (required, optional) = macro_params_decl(&text[h0..h1], &call.name);
+        if required.is_empty() && optional.is_empty() {
+            continue;
+        }
+        let attrs = call_attrs(text, arg.clone());
+        for (name, range) in &attrs {
+            if !required.iter().any(|x| x == name) && !optional.iter().any(|x| x == name) {
+                out.push(Problem {
+                    range: range.clone(),
+                    severity: Severity::Warning,
+                    message: format!("`<@{}>` 没有参数 `{}`", call.name, name),
+                    code: "unknown-macro-param",
+                    fix: None,
+                });
+            }
+        }
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|r| !attrs.iter().any(|(n, _)| n == *r))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            let list = missing.join(", ");
+            out.push(Problem {
+                range: call.name_range.clone(),
+                severity: Severity::Warning,
+                message: format!("`<@{}>` 缺少必需参数 {}", call.name, list),
+                code: "missing-macro-param",
+                fix: None,
+            });
+        }
     }
 
     for interp in scan_interpolations(text) {
@@ -751,6 +1077,40 @@ fn problems(text: &str) -> Vec<Problem> {
             });
         }
     }
+
+    // A `freemarker-ignore` comment suppresses the problems of its own line
+    // and the next one.
+    let ignore = ignore_line_pairs(text, &comments);
+    if !ignore.is_empty() {
+        out.retain(|p| {
+            let line = line_index(text, p.range.start);
+            !ignore.iter().any(|(a, b)| line >= *a && line <= *b)
+        });
+    }
+    out
+}
+
+/// `problems` plus project-aware checks that need the document path: macros
+/// defined in `<#include>`d templates share the namespace, so a plain name
+/// that is missing here is only "unknown" if no included template declares it
+/// (at most 8 capped reads stay inside the diagnostics budget).
+fn problems_in(path: &str, text: &str) -> Vec<Problem> {
+    let mut out = problems(text);
+    let included: Vec<String> = scan_template_refs(text)
+        .into_iter()
+        .filter(|r| r.alias.is_none())
+        .map(|r| r.path)
+        .take(8)
+        .collect();
+    out.retain(|p| {
+        if p.code != "unknown-macro-call" || included.is_empty() {
+            return true;
+        }
+        let name = &text[p.range.clone()];
+        included
+            .iter()
+            .any(|rel| read_template(path, rel).is_none_or(|(_, lib)| find_decl_header(&lib, name).is_none()))
+    });
     out
 }
 
@@ -759,7 +1119,7 @@ impl DiagnosticsProvider for FreeMarker {
         if doc.language != "freemarker" {
             return Vec::new();
         }
-        problems(&doc.text)
+        problems_in(&doc.path, &doc.text)
             .into_iter()
             .map(|p| {
                 Diagnostic::new(
@@ -958,7 +1318,7 @@ impl Providers for FreeMarker {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for problem in problems(&doc.text) {
+        for problem in problems_in(&doc.path, &doc.text) {
             let Some(fix) = problem.fix else {
                 continue;
             };
@@ -1583,7 +1943,7 @@ impl LanguageFeatures for FreeMarker {
                 return Err(Error::Invalid("FreeMarker 文档超过 256 KiB：请选中一段后格式化".into()));
             }
         }
-        Ok(format_edits(&doc.text, range, &options))
+        Ok(format_edits(&doc.text, range, &options, effective_print_width()))
     }
 }
 
@@ -1598,7 +1958,25 @@ impl LanguageFeatures for FreeMarker {
 /// Inline HTML tags: an opening tag whose closing tag is on the same line stays inline.
 const INLINE_HTML_TAGS: &[&str] = &["span", "b", "i", "em", "strong", "small", "label", "a"];
 /// Prettier's default print width: longer logical lines are broken at spaces.
+/// The user's `printWidth` setting ([contributes.settings]) overrides this per
+/// format call.
 const PRINT_WIDTH: usize = 80;
+
+/// The effective print width: the user's `printWidth` setting (JSON integer,
+/// clamped to 40..=200) or Prettier's 80 when unset or malformed. Read per
+/// format call — the host resolves project-over-global and caches it.
+fn effective_print_width() -> usize {
+    match openidea_plugin::host::setting("printWidth") {
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .or_else(|| serde_json::from_str::<usize>(v.trim()).ok())
+            .map(|w| w.clamp(40, 200))
+            .unwrap_or(PRINT_WIDTH),
+        None => PRINT_WIDTH,
+    }
+}
 
 #[derive(Default)]
 struct FmtState {
@@ -2219,7 +2597,7 @@ fn restore_verbatim_lines(out: String, saved: &[Option<String>], base: usize) ->
     result
 }
 
-fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions) -> Vec<TextEdit> {
+fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions, width: usize) -> Vec<TextEdit> {
     let unit = format_unit(options);
     let original: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let (protected_raw, saved) = protect_verbatim_lines(&original);
@@ -2249,17 +2627,17 @@ fn format_edits(text: &str, range: Option<EditorRange>, options: &FormatOptions)
     }
 
     let (span_start, span_end, replacement) = if l0 == 0 && l1 == n - 1 {
-        let logical = build_logical_lines(&raw, PRINT_WIDTH);
+        let logical = build_logical_lines(&raw, width);
         let mut state = FmtState::default();
         let out = format_logical(&logical, &unit, &mut state).join("\n");
         let out = restore_verbatim_lines(out, &saved, 0);
         (0usize, text.len(), out)
     } else {
         // Run the formatter over the prefix to get the nesting state at l0.
-        let prefix = build_logical_lines(&raw[..l0], PRINT_WIDTH);
+        let prefix = build_logical_lines(&raw[..l0], width);
         let mut state = FmtState::default();
         let _ = format_logical(&prefix, &unit, &mut state);
-        let slice = build_logical_lines(&raw[l0..=l1], PRINT_WIDTH);
+        let slice = build_logical_lines(&raw[l0..=l1], width);
         let out = format_logical(&slice, &unit, &mut state).join("\n");
         let out = restore_verbatim_lines(out, &saved, l0);
         let start = starts[l0];
@@ -2328,6 +2706,8 @@ fn find_decl_header(text: &str, name: &str) -> Option<(usize, usize)> {
 struct TemplateRef {
     /// Byte range of the quoted literal, including the quotes.
     literal: Range<usize>,
+    /// Byte range of the whole directive tag (`<#import "x" as ns>`).
+    tag: Range<usize>,
     /// The path text without the quotes.
     path: String,
     /// `(alias, alias_range)` for `<#import "x" as ns>`.
@@ -2369,7 +2749,7 @@ fn scan_template_refs(text: &str) -> Vec<TemplateRef> {
                 }
             }
         }
-        out.push(TemplateRef { literal, path, alias });
+        out.push(TemplateRef { tag: tag.range.clone(), literal, path, alias });
     }
     out
 }
@@ -2658,6 +3038,272 @@ fn builtin_doc(name: &str) -> Option<&'static str> {
     })
 }
 
+// ---- Rename (plugin API 1.21) and file actions ------------------------------------
+
+use openidea_plugin::file_actions::{FileAction, FileOperation, FileActions};
+use openidea_plugin::providers::PrepareRename;
+use openidea_plugin::RenameProvider;
+
+/// Whether every byte of `name` can appear in an identifier.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_ident) && !name.as_bytes()[0].is_ascii_digit()
+}
+
+/// Edits replacing every whole-word occurrence of `name` in `text` that is not
+/// a member access (not preceded by `.`) and not already the new name.
+fn rename_word_edits(text: &str, name: &str, new_name: &str) -> Vec<TextEdit> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(name) {
+        let at = from + pos;
+        from = at + name.len();
+        let end = at + name.len();
+        let boundary_before = at == 0 || !is_ident(b[at - 1]);
+        let boundary_after = end == b.len() || !is_ident(b[end]);
+        if !boundary_before || !boundary_after {
+            continue;
+        }
+        if at > 0 && b[at - 1] == b'.' {
+            continue; // member access `x.name`, not this symbol
+        }
+        out.push(TextEdit {
+            range: EditorRange::new(position(text, at), position(text, end)),
+            text: new_name.to_string(),
+        });
+    }
+    out
+}
+
+/// Edits replacing every `alias.` member-access prefix with `new_alias.`.
+fn rename_alias_edits(text: &str, alias: &str, new_alias: &str, skip: Range<usize>) -> Vec<TextEdit> {
+    let b = text.as_bytes();
+    let pat = format!("{alias}.");
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(&pat) {
+        let at = from + pos;
+        from = at + pat.len();
+        let end = at + alias.len();
+        let boundary_before = at == 0 || !is_ident(b[at - 1]);
+        if !boundary_before || (skip.start <= at && at < skip.end) {
+            continue;
+        }
+        out.push(TextEdit {
+            range: EditorRange::new(position(text, at), position(text, end)),
+            text: new_alias.to_string(),
+        });
+    }
+    out
+}
+
+impl RenameProvider for FreeMarker {
+    /// Names a renameable symbol at `at`: a macro/function/assignment declared
+    /// here, a macro call site, an import alias, or a namespace member.
+    fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
+        if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
+            return None;
+        }
+        let offset_at = offset(&doc.text, at)?;
+        let (start, end) = word_at(&doc.text, offset_at)?;
+        let name = &doc.text[start..end];
+        if !valid_name(name) {
+            return None;
+        }
+        let before = &doc.text[..start];
+        if before.ends_with('?') || before.ends_with("<#") || before.ends_with("</#") {
+            return None; // built-ins and directives are not renameable
+        }
+        if before.ends_with('.') {
+            // `ns.member`: the member lives in the imported template.
+            let head = &before[..before.len() - 1];
+            let (a0, a1) = word_at(head, head.len())?;
+            let alias = &head[a0..a1];
+            let path = alias_to_path(&doc.text, alias)?;
+            let (_, lib) = read_template(&doc.path, &path)?;
+            find_decl_header(&lib, name)?;
+        } else if find_decl_header(&doc.text, name).is_none() && alias_to_path(&doc.text, name).is_none() {
+            return None;
+        }
+        let range = EditorRange::new(position(&doc.text, start), position(&doc.text, end));
+        Some(PrepareRename { range, placeholder: Some(name.to_string()) })
+    }
+
+    /// Cross-file rename: a same-document symbol renames every whole-word
+    /// occurrence here; an import alias renames the directive and every
+    /// `alias.` use; a namespace member renames the declaration, its call
+    /// sites in the imported template, and every `ns.member` use here.
+    fn rename(&mut self, doc: &Document, at: Position, new_name: &str) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
+        if doc.language != "freemarker" || doc.text.len() > 128 << 10 {
+            return Ok(Vec::new());
+        }
+        if !valid_name(new_name) {
+            return Err(Error::Invalid(format!("`{new_name}` 不是合法的 FreeMarker 标识符")));
+        }
+        let Some(offset_at) = offset(&doc.text, at) else { return Ok(Vec::new()) };
+        let Some((start, end)) = word_at(&doc.text, offset_at) else { return Ok(Vec::new()) };
+        let name = doc.text[start..end].to_string();
+        if name == new_name {
+            return Ok(Vec::new());
+        }
+        let before = &doc.text[..start];
+
+        // `ns.member` — rename inside the imported template and every
+        // `ns.member` use in the importing document.
+        if before.ends_with('.') {
+            let head = &before[..before.len() - 1];
+            let Some((a0, a1)) = word_at(head, head.len()) else { return Ok(Vec::new()) };
+            let alias = &head[a0..a1];
+            let Some(path) = alias_to_path(&doc.text, alias) else { return Ok(Vec::new()) };
+            let Some((abs, lib)) = read_template(&doc.path, &path) else { return Ok(Vec::new()) };
+            let lib_edits = rename_word_edits(&lib, &name, new_name);
+            if lib_edits.is_empty() {
+                return Ok(Vec::new());
+            }
+            let doc_edits = rename_alias_member_edits(&doc.text, alias, &name, new_name);
+            return Ok(vec![(abs, lib_edits), (doc.path.clone(), doc_edits)]);
+        }
+
+        // Import alias — rename the directive's alias and all `alias.` uses.
+        if find_decl_header(&doc.text, &name).is_none() {
+            if let Some((alias_range, tag_range)) = import_alias_range(&doc.text, &name) {
+                let mut edits = vec![TextEdit {
+                    range: EditorRange::new(position(&doc.text, alias_range.start), position(&doc.text, alias_range.end)),
+                    text: new_name.to_string(),
+                }];
+                edits.extend(rename_alias_edits(&doc.text, &name, new_name, tag_range));
+                return Ok(vec![(doc.path.clone(), edits)]);
+            }
+        }
+
+        // Same-document symbol: every whole-word occurrence.
+        let edits = rename_word_edits(&doc.text, &name, new_name);
+        Ok(if edits.is_empty() { Vec::new() } else { vec![(doc.path.clone(), edits)] })
+    }
+}
+
+/// Edits replacing every `alias.member` occurrence with `alias.new_name`.
+fn rename_alias_member_edits(text: &str, alias: &str, member: &str, new_member: &str) -> Vec<TextEdit> {
+    let pat = format!("{alias}.{member}");
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(&pat) {
+        let at = from + pos;
+        from = at + pat.len();
+        let member_start = at + alias.len() + 1;
+        let member_end = member_start + member.len();
+        let boundary_before = at == 0 || !is_ident(b[at - 1]);
+        let boundary_after = member_end == b.len() || !is_ident(b[member_end]);
+        if !boundary_before || !boundary_after {
+            continue;
+        }
+        out.push(TextEdit {
+            range: EditorRange::new(position(text, member_start), position(text, member_end)),
+            text: new_member.to_string(),
+        });
+    }
+    out
+}
+
+/// The alias range and whole-tag range of the `<#import ... as alias>`
+/// directive that binds `alias`, when this document imports it.
+fn import_alias_range(text: &str, alias: &str) -> Option<(Range<usize>, Range<usize>)> {
+    scan_template_refs(text).into_iter().find_map(|r| {
+        r.alias.and_then(|(a, ar)| (a == alias).then(|| (ar, r.tag)))
+    })
+}
+
+impl FileActions for FreeMarker {
+    /// On a `<#macro name ...>` block header: offer to extract the block into
+    /// its own template file. The edits are computed when the user picks the
+    /// action, so the file layout is decided then, not when listing.
+    fn file_actions(&mut self, doc: &Document, selection: EditorRange) -> Vec<FileAction> {
+        if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
+            return Vec::new();
+        }
+        let Some(sel_start) = offset(&doc.text, selection.start) else { return Vec::new() };
+        let (tags, comments) = scan_tags(&doc.text);
+        for tag in &tags {
+            if tag.closing || tag.name != "macro" || !tag.range.contains(&sel_start) || in_comment(tag.range.start, &comments) {
+                continue;
+            }
+            let Some(arg) = &tag.argument else { continue };
+            let raw = doc.text[arg.clone()].trim_start();
+            let name = raw.split(|c: char| c.is_whitespace() || c == '=' || c == '(').next().unwrap_or("");
+            if !valid_name(name) {
+                continue;
+            }
+            let Some(block) = block_range(&tags, tag) else { continue };
+            return vec![FileAction {
+                title: format!("FreeMarker: 提取宏 `{name}` 到独立文件 macros/{name}.ftl"),
+                kind: Some("refactor".into()),
+                preferred: false,
+                operations: Vec::new(),
+                edits: Vec::new(),
+                open: None,
+                data: Some(
+                    serde_json::json!({ "name": name, "start": block.start, "end": block.end })
+                        .to_string(),
+                ),
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Creates `macros/<name>.ftl` with the macro block and replaces the block
+    /// with `<#import "macros/<name>.ftl">` — without an alias the import
+    /// merges into the current namespace, so every `<@name>` call site keeps
+    /// working unchanged.
+    fn resolve_file_action(&mut self, doc: &Document, action: FileAction) -> Result<FileAction, Error> {
+        let Some(data) = &action.data else { return Ok(action) };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { return Ok(action) };
+        let (Some(name), Some(s), Some(e)) = (
+            v.get("name").and_then(|x| x.as_str()).map(str::to_owned),
+            v.get("start").and_then(|x| x.as_u64()).map(|x| x as usize),
+            v.get("end").and_then(|x| x.as_u64()).map(|x| x as usize),
+        ) else {
+            return Ok(action);
+        };
+        if e > doc.text.len() || s >= e || !valid_name(&name) {
+            return Err(Error::Invalid("宏块定位失败，请重试".into()));
+        }
+        let block_text = doc.text[s..e].trim_end().to_string();
+        let rel = format!("macros/{name}.ftl");
+        let abs = match parent_dir(&doc.path) {
+            Some(dir) => join_path(dir, &rel),
+            None => return Err(Error::Invalid("文档不在项目目录内".into())),
+        };
+        let import = format!("<#import \"{rel}\">");
+        let mut action = action;
+        action.operations = vec![FileOperation::Create { path: abs.clone(), text: format!("{block_text}\n"), overwrite: false }];
+        action.edits = vec![(doc.path.clone(), vec![TextEdit {
+            range: EditorRange::new(position(&doc.text, s), position(&doc.text, e)),
+            text: import,
+        }])];
+        action.open = Some(abs);
+        action.data = None;
+        Ok(action)
+    }
+}
+
+/// Byte range of the whole block opened by `header` (a `<#macro>` tag),
+/// including its closing tag. `None` for self-closing calls.
+fn block_range(tags: &[Tag], header: &Tag) -> Option<Range<usize>> {
+    let mut depth = 0i32;
+    for tag in tags.iter().filter(|t| t.name == "macro" && t.range.start >= header.range.start) {
+        if tag.closing {
+            depth -= 1;
+            if depth == 0 {
+                return Some(header.range.start..tag.range.end);
+            }
+        } else {
+            depth += 1;
+        }
+    }
+    None
+}
+
 impl InlayHints for FreeMarker {
     fn inlay_hints(&mut self, doc: &Document, range: EditorRange) -> Vec<InlayHint> {
         if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
@@ -2700,7 +3346,7 @@ impl SemanticTokens for FreeMarker {
     }
 }
 
-openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, diagnostics, language_features, injections, inlay_hints, semantic_tokens);
+openidea_plugin::register_plugin!(FreeMarker, providers, syntax, hover, diagnostics, language_features, injections, inlay_hints, semantic_tokens, rename, file_actions);
 
 #[cfg(test)]
 mod tests {
@@ -2855,7 +3501,7 @@ mod tests {
     }
 
     fn formatted(text: &str) -> String {
-        let edits = format_edits(text, None, &two_spaces());
+        let edits = format_edits(text, None, &two_spaces(), PRINT_WIDTH);
         if edits.is_empty() { text.to_string() } else { edits[0].text.clone() }
     }
 
@@ -2870,7 +3516,7 @@ mod tests {
             "<#if user>\n  <p>hi</p>\n  <ul>\n    <li>a</li>\n    <li>b</li>\n  </ul>\n</#if>"
         );
         let once = formatted(text);
-        assert!(format_edits(&once, None, &two_spaces()).is_empty());
+        assert!(format_edits(&once, None, &two_spaces(), PRINT_WIDTH).is_empty());
     }
 
     #[test]
@@ -2919,7 +3565,7 @@ mod tests {
     fn format_selection_uses_document_state() {
         let text = "<#if user>\n<p>hi</p>\n</#if>";
         let range = EditorRange::new(Position { line: 1, character: 0 }, Position { line: 1, character: 9 });
-        let edits = format_edits(text, Some(range), &two_spaces());
+        let edits = format_edits(text, Some(range), &two_spaces(), PRINT_WIDTH);
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].text, "  <p>hi</p>\n");
         assert_eq!(edits[0].range.start.line, 1);
@@ -2929,7 +3575,7 @@ mod tests {
     #[test]
     fn format_respects_tabs_and_normalizes_crlf() {
         let text = "<#if x>\r\n<p>a</p>\r\n</#if>";
-        let edits = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: false });
+        let edits = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: false }, PRINT_WIDTH);
         assert_eq!(edits[0].text, "<#if x>\n\t<p>a</p>\n</#if>");
     }
 
@@ -2995,6 +3641,145 @@ mod tests {
         assert!(diags("<#macro box></#macro>\n<#macro box></#macro>")
             .iter()
             .any(|m| m.contains("重复定义")));
+    }
+
+    #[test]
+    fn diagnostics_flag_undefined_macro_calls_with_suggestion() {
+        let text = "<#macro box></#macro>\n<@box/>\n<@bx/>\n<@ghost/>";
+        let messages = diags(text);
+        assert!(messages.iter().any(|m| m.contains("<@bx>") && m.contains("<@box>")), "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("<@ghost>")), "{messages:?}");
+        // A declared macro that is called stays clean.
+        assert!(!messages.iter().any(|m| m.contains("<@box>）") || m.contains("调用了未定义的宏 `<@box>`")));
+    }
+
+    #[test]
+    fn diagnostics_validate_macro_call_parameters() {
+        let text = "<#macro box a b = 2>hi</#macro>\n<@box a=1/>\n<@box a=1 b=3 c=4/>";
+        let messages = diags(text);
+        assert!(messages.iter().any(|m| m.contains("缺少必需参数 b")), "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("没有参数 `c`")), "{messages:?}");
+        // Space-separated declarations and a complete call stay clean.
+        let text2 = "<#macro box a b>hi</#macro>\n<@box a=1 b=2/>";
+        assert!(!diags(text2).iter().any(|m| m.contains("参数")));
+    }
+
+    #[test]
+    fn diagnostics_flag_unknown_import_namespace() {
+        let messages = diags("<@u.box/>");
+        assert!(messages.iter().any(|m| m.contains("命名空间 `u` 未通过")), "{messages:?}");
+    }
+
+    #[test]
+    fn diagnostics_flag_unused_imports_with_removal_fix() {
+        let text = "<#import \"lib/util.ftl\" as util>\n<p>hi</p>";
+        let actions = fixes(text);
+        assert!(actions.iter().any(|a| a.title.contains("`util` 未被使用")), "{actions:?}");
+        // A used alias stays clean.
+        let text2 = "<#import \"lib/util.ftl\" as util>\n<@util.box/>";
+        assert!(!diags(text2).iter().any(|m| m.contains("未被使用")));
+    }
+
+    #[test]
+    fn freemarker_ignore_comment_suppresses_lines() {
+        let text = "<#macro box></#macro>\n<#-- freemarker-ignore -->\n<@ghost/>\n<@spook/>";
+        let messages = diags(text);
+        assert!(messages.iter().any(|m| m.contains("<@spook>")), "{messages:?}");
+        assert!(!messages.iter().any(|m| m.contains("<@ghost>")), "{messages:?}");
+    }
+
+    #[test]
+    fn prepare_rename_targets_symbols_not_builtins() {
+        let text = "<#macro box>hi</#macro>\n<@box/>\n${user.name?upper_case}";
+        let mut p = FreeMarker;
+        // The macro call is renameable.
+        let at = position(text, text.find("@box").unwrap() + 2);
+        assert!(p.prepare_rename(&doc(text), at).is_some());
+        // Built-ins after `?` are not.
+        let builtin = position(text, text.find("upper_case").unwrap() + 3);
+        assert!(p.prepare_rename(&doc(text), builtin).is_none());
+    }
+
+    #[test]
+    fn rename_renames_whole_words_only() {
+        let text = "<#macro box>hi</#macro>\n<@box/>\n<@box>deep</@box>\n${item.box}x";
+        let mut p = FreeMarker;
+        let at = position(text, text.find("@box").unwrap() + 2);
+        let edits = p.rename(&doc(text), at, "panel").unwrap();
+        let applied = apply_edits(text, &edits[0].1);
+        assert_eq!(applied, "<#macro panel>hi</#macro>\n<@panel/>\n<@panel>deep</@panel>\n${item.box}x");
+    }
+
+    #[test]
+    fn rename_renames_an_import_alias_in_place() {
+        let text = "<#import \"lib/util.ftl\" as util>\n<@util.box/>\n${util.sep}";
+        let mut p = FreeMarker;
+        let at = position(text, text.find("util.").unwrap() + 2);
+        let edits = p.rename(&doc(text), at, "u").unwrap();
+        assert_eq!(edits.len(), 1);
+        let applied = apply_edits(text, &edits[0].1);
+        assert_eq!(applied, "<#import \"lib/util.ftl\" as u>\n<@u.box/>\n${u.sep}");
+    }
+
+    #[test]
+    fn rename_crosses_files_for_namespace_members() {
+        let mock = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        mock.set_project_root(Some("C:/proj"));
+        mock.add_file("C:/proj/lib/util.ftl", "<#macro box>hi</#macro>\n<@box/>\n<@box>deep</@box>");
+        let text = "<#import \"lib/util.ftl\" as u>\n<@u.box/>";
+        let mut p = FreeMarker;
+        let at = position(text, text.find("box").unwrap() + 1);
+        let edits = p.rename(&doc(text), at, "panel").unwrap();
+        assert_eq!(edits.len(), 2, "the imported template and the importer");
+        let (lib_path, lib_edits) = edits.iter().find(|(path, _)| path.ends_with("util.ftl")).unwrap();
+        assert_eq!(lib_path, "C:/proj/lib/util.ftl");
+        let lib = mock_read(&lib_path);
+        assert_eq!(apply_edits(&lib, lib_edits), "<#macro panel>hi</#macro>\n<@panel/>\n<@panel>deep</@panel>");
+        let doc_edits = &edits.iter().find(|(path, _)| path.ends_with("t.ftl")).unwrap().1;
+        assert_eq!(apply_edits(text, doc_edits), "<#import \"lib/util.ftl\" as u>\n<@u.panel/>");
+    }
+
+    #[test]
+    fn file_action_extracts_a_macro_to_its_own_template() {
+        let text = "<#assign a = 1>\n<#macro box>hi</#macro>\n<@box/>";
+        let mut p = FreeMarker;
+        let at = position(text, text.find("macro").unwrap() + 1);
+        let mut actions = p.file_actions(&doc(text), EditorRange::new(at, at));
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].title.contains("提取宏 `box`"), "{actions:?}");
+        let resolved = p.resolve_file_action(&doc(text), actions.remove(0)).unwrap();
+        // The new file holds the block; the template imports it without an
+        // alias, so `<@box/>` call sites keep working.
+        match &resolved.operations[..] {
+            [FileOperation::Create { path, text: created, .. }] => {
+                assert!(path.ends_with("macros/box.ftl"), "{path}");
+                assert_eq!(created.trim(), "<#macro box>hi</#macro>");
+            }
+            ops => panic!("{ops:?}"),
+        }
+        assert_eq!(resolved.edits.len(), 1);
+        let applied = apply_edits(text, &resolved.edits[0].1);
+        assert_eq!(applied, "<#assign a = 1>\n<#import \"macros/box.ftl\">\n<@box/>");
+        assert_eq!(resolved.open.as_deref(), Some("C:/proj/macros/box.ftl"));
+    }
+
+    /// Applies edits by (start, end, text) on the plain text.
+    fn apply_edits(text: &str, edits: &[TextEdit]) -> String {
+        let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+        sorted.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        let mut out = text.to_string();
+        for e in sorted.iter().rev() {
+            let s = offset(text, e.range.start).unwrap();
+            let t = offset(text, e.range.end).unwrap();
+            out.replace_range(s..t, &e.text);
+        }
+        out
+    }
+
+    fn mock_read(path: &str) -> String {
+        // The mock's files live in its state; re-read through a project.
+        let project = openidea_plugin::host::project_of(path).expect("mock project");
+        project.read_file(path).expect("mock file")
     }
 
     #[test]
@@ -3103,7 +3888,7 @@ mod tests {
     #[test]
     fn formatting_preserves_pre_and_textarea_whitespace() {
         let text = "<div>\n<pre>\n    keep   spaces\n</pre>\n<p>x</p>\n</div>";
-        let edits = format_edits(text, None, &two_spaces());
+        let edits = format_edits(text, None, &two_spaces(), PRINT_WIDTH);
         assert_eq!(edits.len(), 1);
         assert!(edits[0].text.contains("    keep   spaces"), "{:?}", edits[0].text);
         assert!(edits[0].text.contains("  <p>x</p>"));
@@ -3112,14 +3897,17 @@ mod tests {
     #[test]
     fn formatting_supports_prettier_two_space_preset() {
         let text = "<#if x>\n<p>a</p>\n</#if>";
-        let edits = format_edits(text, None, &two_spaces());
+        let edits = format_edits(text, None, &two_spaces(), PRINT_WIDTH);
         assert_eq!(edits[0].text, "<#if x>\n  <p>a</p>\n</#if>");
-        let four = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: true });
+        let four = format_edits(text, None, &FormatOptions { tab_size: 4, insert_spaces: true }, PRINT_WIDTH);
         assert_eq!(four[0].text, "<#if x>\n    <p>a</p>\n</#if>");
     }
 
     #[test]
     fn large_document_allows_selection_formatting() {
+        // `format` reads the printWidth setting; a mock host returns no value,
+        // so the Prettier default applies.
+        let _mock = openidea_plugin::mock::MockHost::install().with_capabilities(&[]);
         let mut text = String::new();
         for i in 0..20000 {
             text.push_str(&format!("<p>line {i}</p>\n"));
