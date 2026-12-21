@@ -66,7 +66,7 @@ No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA
 
 ## Requirements
 
-- OpenIDEA with plugin API `^1.21` (0.4.0 uses the rename provider; formatting settings need the plugin settings API).
+- OpenIDEA with plugin API `^1.24` (0.4.1 is compiled with the 1.24 SDK; rename needs 1.21 and formatting settings need the settings API). The 0.4.0 build targeted API 1.25 and could not be installed on 1.24-era IDEs — use 0.4.1 on those.
 - For building: Rust via rustup, with the `wasm32-wasip2` target.
 
 ## Install the plugin tool (once)

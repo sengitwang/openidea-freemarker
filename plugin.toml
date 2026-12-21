@@ -1,15 +1,16 @@
 id = "sengitwang.freemarker"
 name = "FreeMarker"
-version = "0.4.0"
+version = "0.4.1"
 description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting and semantic tokens for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins and common expressions, hover documentation, Go to Declaration for macros and variables — including across files through <#import>/<#include>, with clickable template paths — same-document occurrence highlighting, and Prettier-style formatting (prettier-plugin-freemarker compatible: configurable line width, multiline macro joining, FTL/HTML/JSON nesting indentation; whole file or selection)."
 authors = ["sengitwang"]
 license = "MIT"
 homepage = "https://github.com/sengitwang/openidea-freemarker"
-change-notes = """0.4.0: rename — Ctrl+R renames macros, functions, assignments and import aliases across the document and, for namespace members, across the importing and imported templates (new plugin API 1.21); file actions — extract a macro block into its own template file with an import that keeps every call site working; diagnostics for calls to undefined macros, missing or unknown macro call parameters and unused <#import> aliases, all suppressible per line with a `<#-- freemarker-ignore -->` comment; user-configurable formatter line width (Settings › Plugins › FreeMarker); new snippets (<#compress>, <#escape>, <#attempt>, <#items>/<#sep>).
+change-notes = """0.4.1: rebuilt with the 1.24 SDK so the wasm imports match API 1.24 hosts (0.4.0 needed API 1.25 and could not be installed on 1.24-era IDEs); all 0.4.0 features retained.
+0.4.0: rename — Ctrl+R renames macros, functions, assignments and import aliases across the document and, for namespace members, across the importing and imported templates (new plugin API 1.21); file actions — extract a macro block into its own template file with an import that keeps every call site working; diagnostics for calls to undefined macros, missing or unknown macro call parameters and unused <#import> aliases, all suppressible per line with a `<#-- freemarker-ignore -->` comment; user-configurable formatter line width (Settings › Plugins › FreeMarker); new snippets (<#compress>, <#escape>, <#attempt>, <#items>/<#sep>).
 0.3.0: cross-file navigation — Go to Definition and hover across <#import>/<#include> (project.read capability), clickable template paths, completion of template paths and imported-namespace macros; semantic tokens; diagnostics for unused macros/functions, ?eval/?new/?interpret injection risk and <#assign> inside macros (quick fix to <#local>); end-tag inlay hints naming the matching opening directive."""
 categories = ["languages"]
 icon = "icon.svg"
-engines.openidea = "^1.21"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = ["on-language:freemarker"]
 
