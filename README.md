@@ -21,6 +21,14 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
   - honors the editor's formatter indent options (the language definition sets 4-space indentation by default); output uses `\n` line endings like Prettier.
   - Whole file (Reformat Code) or the selected lines (selection uses the nesting state of the lines above it).
 
+### 0.5.0 additions
+
+- **Cross-file completion fixes**: `${ns.` and `${ns.bo` now merge imported-namespace members with local keywords/variables instead of being swallowed by `if items.is_empty()`; template-path completion raises the file cap from 50 to 400 per glob and normalises `..` segments.
+- **Large templates**: syntax ceiling raised to 2 MiB (1 MiB for interactive providers); oversized documents still receive prefix highlighting, structure and folding instead of silently losing all analysis, and selection-only formatting is capped at 2 MiB.
+- **Language coverage & performance**: FreeMarker 2.3.32 directives (`escape`, `noparse`, `visit`, `recurse`, `fallback`, `items`, `sep`, …) and built-ins (`sort_by`, `group_by`, `unique`, `take`, `drop`, `sum`, `then`, `switch`, `iso_utc`, `keep_after`, …); `-` is no longer treated as an identifier character; one content-addressed parse cache (8-slot LRU) is shared by highlighting/structure/diagnostics/completion/inlay hints, and included templates are read once per diagnostics pass.
+- **API 1.26 features**: multi-variant inline ghost text (Show Next/Previous Inline Proposal), rendered `<#-- ... -->` documentation comments, gutter line markers (imports → template, declarations → first call), reference code lenses above `<#macro>`/`<#function>`, deferred `resolve_code_action` for deleting unused declarations, and theme-aware `set_font_labels` closing-tag labels.
+- **Formatter settings**: `printWidth`, `indentSize` and `blankLinesAfterMacro` under Settings › Plugins › FreeMarker.
+
 ### 0.2.0 additions
 
 - **Diagnostics (squiggles)**: unclosed or mismatched directive blocks, stray `</#...>`, `<#else>`/`<#case>` outside their block, unterminated `${...}`, unknown directives/built-ins (with "did you mean" suggestions) and duplicate macro/function declarations.
@@ -29,35 +37,9 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
 - **Ctrl+W selection ranges**: word → interpolation/tag → directive block → HTML element.
 - **Embedded languages**: `<script>` and `<style>` bodies are injected as JavaScript/CSS for highlighting.
 - **Inlay hints**: loop variables show their source list; positional macro arguments show the formal parameter name.
-- **Formatting refinements**: 2-space and 4-space presets (default 4), `<pre>`/`<textarea>` whitespace preserved verbatim, and selection-only formatting for documents over 256 KiB.
+- **Formatting refinements**: 2-space and 4-space presets (default 4), `<pre>`/`<textarea>` whitespace preserved verbatim, and selection-only formatting for documents over 2 MiB.
 
-### 0.3.0 additions
-
-- **Cross-file navigation** (needs the `project.read` capability, requested on install):
-  - Go to Declaration from `<@ns.macroName>` / `${ns.var}` jumps into the template imported by `<#import "lib.ftl" as ns>`;
-  - Clickable template paths inside `<#include>` / `<#import>` / `<#namespace>` literals (Ctrl+click or the document-links underline);
-  - Hover over `ns.macroName` shows the macro header from the imported template;
-  - Completion of project template paths inside include/import strings, and of the macros/functions of an imported namespace after `ns.`.
-- **Semantic tokens**: the lexer's tokens are exported as LSP semantic tokens (keywords, strings, numbers, comments, variables, built-in functions, operators), so themes that support semantic highlighting render built-ins and directive syntax more precisely than TextMate alone.
-- **More diagnostics**:
-  - a macro/function declared but never used in the document (`unused-declaration`);
-  - `?eval` / `?new` / `?interpret` flagged as an injection risk (`unsafe-builtin`);
-  - `<#assign>` inside a macro/function suggests `<#local>` with a one-click quick fix (`assign-in-macro`).
-- **End-tag inlay hints**: a closing `</#if>` / `</#list>` deep in nesting shows a hint naming its matching opening directive.
-
-No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Cross-file navigation is provided natively through the `project.read` capability described below.
-
-### 0.4.0 additions
-
-- **Rename (Ctrl+R / Shift+F6, plugin API 1.21)**:
-  - a macro, function or assignment declared in the document — renames every whole-word occurrence in the document;
-  - an import alias — renames the `<#import ... as alias>` directive and every `alias.` member use;
-  - a namespace member `ns.macroName` — renames the declaration and its call sites inside the imported template, plus every `ns.member` use in the importing document (other importers of the same library are not touched yet).
-- **File actions**: on a `<#macro name ...>` header, "提取宏到独立文件" creates `macros/<name>.ftl` with the block and replaces it with `<#import "macros/<name>.ftl">` — an alias-less import merges into the current namespace, so every `<@name>` call site keeps working unchanged.
-- **More diagnostics**: calls to undefined macros (with "did you mean" suggestions), unknown namespaces `<@ns.name>`, macro calls with missing required or unknown parameters, and unused `<#import>` aliases (quick fix removes the directive). Macros defined in `<#include>`d templates are correctly treated as known (include shares the namespace).
-- **Diagnostic suppression**: a `<#-- freemarker-ignore -->` comment suppresses the problems of its own line and the next one.
-- **Configurable formatter line width**: Settings › Plugins › FreeMarker › 格式化行宽 (`printWidth`, 40–200, default 80 = Prettier's default).
-- **New snippets**: `<#compress>`, `<#attempt>`/`<#recover>`, `<#escape>`, `<#items>`, `<#sep>`, `<#nested>`, `<#global>`, `<#local>`.
+No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA. Reformat Code uses the plugin formatter only after you pick it in **Settings › Editor › Code Style › Formatter › Plugin Formatters: freemarker → FreeMarker**; otherwise (Automatic) the IDE tries the language server and shows its "No language server available" hint. Rename and cross-file Find Usages are still LSP-only operations; the plugin API has no provider for them.
 
 ## Installation
 
@@ -66,13 +48,13 @@ No language server is needed for any of these. FreeMarker has no LSP in OpenIDEA
 
 ## Requirements
 
-- OpenIDEA with plugin API `^1.24` (0.4.1 is compiled with the 1.24 SDK; rename needs 1.21 and formatting settings need the settings API). The 0.4.0 build targeted API 1.25 and could not be installed on 1.24-era IDEs — use 0.4.1 on those.
+- OpenIDEA with plugin API `^1.26` (SDK v0.1.63).
 - For building: Rust via rustup, with the `wasm32-wasip2` target.
 
 ## Install the plugin tool (once)
 
 ```sh
-cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.50 ide-host --bin openidea-plugin
+cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.63 ide-host --bin openidea-plugin
 ```
 
 ## Build, test and load
@@ -83,7 +65,7 @@ openidea-plugin build      # -> dist/plugin.wasm + validation
 openidea-plugin link       # link this folder into OpenIDEA for development
 ```
 
-Then open **Settings › Plugins**, find **FreeMarker** under "Linked for development", accept its permissions (it asks for none), and reload the plugin after each rebuild.
+Then open **Settings › Plugins**, find **FreeMarker** under "Linked for development", accept its `project.read` permission (used for cross-file navigation, completion and diagnostics), and reload the plugin after each rebuild.
 
 To package for release:
 
@@ -95,11 +77,13 @@ Keep the signing key outside this repository.
 
 ## Permissions
 
-Since 0.3.0 the plugin requests `project.read`: reading templates in the open project is what powers cross-file Go to Declaration, template-path completion and clickable `<#import>`/`<#include>` paths. It does not write files, run processes or access the network. OpenIDEA asks for this permission once at install/upgrade time.
+`project.read` (required) — reads `<#import>`/`<#include>` templates in the open project for cross-file navigation, diagnostics and namespace-member completion. No process, write or network capabilities.
 
 ## Technical details
 
-Highlighting, structure and folding come from a hand-written lexer exported as the `syntax-provider` (world `plugin-syntax`). Completion and Go to Declaration are exported via `providers`; hover documentation via `hover-provider`; document highlights and formatting via `language-features` (API 1.4). File detection, block comments and indentation are declared in `languages/freemarker.toml`. All offsets are UTF-8 byte offsets as required by the plugin API. Documents larger than 256 KiB skip syntax analysis to keep editing responsive.
+The Rust source is split into focused modules under `src/`: `model` (constants and data types), `cache` (content-addressed 8-slot LRU parse cache), `syntax` (lexer, structure, folding), `plugin` (activation and font inline labels), `diagnostics`, `providers` (completion, inline suggestions, code actions, hover, rendered docs), `features` (inlay hints, injections, formatting/lenses/document links), `formatter`, `crossfile` (path resolution, rename helpers) and `navigation` (rename, file actions, hints, semantic tokens).
+
+Highlighting, structure and folding come from a hand-written lexer exported as the `syntax-provider`. Completion, inline suggestions, code actions, line markers and Go to Declaration are exported via `providers`, `completion-list` and `inline-suggestions`; hover and rendered docs via `hover-provider` and `rendered-doc`; document highlights, formatting and code lenses via `language-features`. File detection, block comments and indentation are declared in `languages/freemarker.toml`. All offsets are UTF-8 byte offsets as required by the plugin API; the SDK is referenced by relative path (`../../sdk/openidea-plugin-0.1.63`). Documents over 2 MiB are processed from the start up to that cap so large templates keep highlighting and structure.
 
 ## License
 

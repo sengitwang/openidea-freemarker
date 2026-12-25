@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-freemarker"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
@@ -11,10 +11,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Local checkout of the upstream SDK (repo HEAD, plugin API 1.25). To pin a
-# released version instead, replace this with:
-# openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.50" }
-openidea-plugin = { path = "D:/soft/OpenIDEA/openidea-0161/sdk/rust/openidea-plugin" }
+# The v0.1.63 SDK (plugin API 1.26, matching OpenIDEA 0.1.63). To build against
+# a local checkout instead, replace this with e.g.:
+# openidea-plugin = { path = "…/sdk/openidea-plugin-0.1.63" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.63" }
 serde_json = "1.0"
 
 [profile.release]

@@ -1,16 +1,18 @@
 id = "sengitwang.freemarker"
 name = "FreeMarker"
-version = "0.4.1"
-description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting and semantic tokens for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins and common expressions, hover documentation, Go to Declaration for macros and variables — including across files through <#import>/<#include>, with clickable template paths — same-document occurrence highlighting, and Prettier-style formatting (prettier-plugin-freemarker compatible: configurable line width, multiline macro joining, FTL/HTML/JSON nesting indentation; whole file or selection)."
+version = "0.5.0"
+description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting and semantic tokens for directives, interpolations, comments and strings, structure view and folding of directive blocks, completion of built-in directives, built-ins, imported-namespace members and template paths, multi-variant inline ghost text, hover and rendered documentation, code lenses and line markers, Go to Declaration for macros and variables — including across files through <#import>/<#include>, with clickable template paths — same-document occurrence highlighting, theme-aware closing-tag inline labels, and Prettier-style formatting (prettier-plugin-freemarker compatible: configurable line width, indentation and macro spacing; whole file or selection)."
 authors = ["sengitwang"]
 license = "MIT"
 homepage = "https://github.com/sengitwang/openidea-freemarker"
-change-notes = """0.4.1: rebuilt with the 1.24 SDK so the wasm imports match API 1.24 hosts (0.4.0 needed API 1.25 and could not be installed on 1.24-era IDEs); all 0.4.0 features retained.
+change-notes = """0.5.0: P0 — fixed `${ns.` namespace member completion being swallowed by local candidates, raised document ceilings to 2 MiB (1 MiB interactive) with graceful prefix processing so large templates no longer lose highlighting/navigation; P1 — completed FreeMarker 2.3.32 directive/builtin lists, excluded `-` from identifiers, added a content-addressed parse cache shared by all providers, deduplicated included-template reads, normalized `..` template paths and raised path-completion coverage; P2 — API 1.26 multi-variant inline completions, rendered doc comments, line markers, reference code lenses, deferred unused-declaration refactoring, theme-aware font inline labels for closing tags, and configurable indent/blank-line formatter settings.
+0.4.2: rebuilt with the v0.1.63 SDK (plugin API 1.26) for OpenIDEA 0.1.63; all 0.4.1 features retained.
+0.4.1: rebuilt with the 1.24 SDK so the wasm imports match API 1.24 hosts (0.4.0 needed API 1.25 and could not be installed on 1.24-era IDEs); all 0.4.0 features retained.
 0.4.0: rename — Ctrl+R renames macros, functions, assignments and import aliases across the document and, for namespace members, across the importing and imported templates (new plugin API 1.21); file actions — extract a macro block into its own template file with an import that keeps every call site working; diagnostics for calls to undefined macros, missing or unknown macro call parameters and unused <#import> aliases, all suppressible per line with a `<#-- freemarker-ignore -->` comment; user-configurable formatter line width (Settings › Plugins › FreeMarker); new snippets (<#compress>, <#escape>, <#attempt>, <#items>/<#sep>).
 0.3.0: cross-file navigation — Go to Definition and hover across <#import>/<#include> (project.read capability), clickable template paths, completion of template paths and imported-namespace macros; semantic tokens; diagnostics for unused macros/functions, ?eval/?new/?interpret injection risk and <#assign> inside macros (quick fix to <#local>); end-tag inlay hints naming the matching opening directive."""
 categories = ["languages"]
 icon = "icon.svg"
-engines.openidea = "^1.24"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-language:freemarker"]
 
@@ -18,11 +20,11 @@ activation = ["on-language:freemarker"]
 schema = "settings.schema.json"
 
 [capabilities]
-required = ["project.read"]
+required = ["project.read", "editor.read"]
 optional = []
 
 [[contributes.providers]]
-kinds = ["completion", "hover", "definition", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "injections", "signature-help", "inlay-hints", "document-links", "semantic-tokens", "rename"]
+kinds = ["completion", "inline-completion", "hover", "rendered-doc", "definition", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "injections", "signature-help", "inlay-hints", "document-links", "code-lenses", "line-markers", "semantic-tokens", "rename"]
 languages = ["freemarker"]
 
 [[contributes.languages]]

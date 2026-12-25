@@ -8,6 +8,24 @@
       "maximum": 200,
       "step": 1,
       "default": 80
+    },
+    "indentSize": {
+      "type": "integer",
+      "title": "缩进空格数",
+      "description": "覆盖编辑器的缩进设置；0 表示沿用编辑器 Code Style 的 tab/indent 设置",
+      "minimum": 0,
+      "maximum": 8,
+      "step": 1,
+      "default": 0
+    },
+    "blankLinesAfterMacro": {
+      "type": "integer",
+      "title": "宏块后的空行数",
+      "description": "在 </#macro> 与 </#function> 之后自动保留的空行数（0 表示不额外插入）",
+      "minimum": 0,
+      "maximum": 3,
+      "step": 1,
+      "default": 0
     }
   }
 }
