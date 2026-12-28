@@ -97,7 +97,12 @@ impl Providers for FreeMarker {
                     if let Some((a_start, a_end)) = word_at(&text[..dot], dot) {
                         if let Some(path) = alias_to_path(text, &text[a_start..a_end]) {
                             if let Some((_, lib)) = read_template(&doc.path, &path) {
-                                names.extend(lib_completion_items(&lib).into_iter().map(|i| i.label));
+                                names.extend(
+                                    lib_completion_items(&lib)
+                                        .into_iter()
+                                        .filter(|i| matches!(i.kind, Some(CompletionKind::Method) | Some(CompletionKind::Function)))
+                                        .map(|i| i.label),
+                                );
                             }
                         }
                     }
@@ -194,54 +199,7 @@ impl Providers for FreeMarker {
     /// importing template, or from a template path to that file. Built-ins
     /// (`?name`) and directives have no target.
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        if doc.language != "freemarker" || doc.text.len() > MAX_INTERACTIVE_BYTES {
-            return Vec::new();
-        }
-        let Some(offset_at) = offset(&doc.text, at) else {
-            return Vec::new();
-        };
-        // Inside a template path literal: jump to the referenced file.
-        for refr in scan_template_refs(&doc.text) {
-            if refr.literal.start + 1 <= offset_at && offset_at <= refr.literal.end.saturating_sub(1) {
-                if let Some((abs, _)) = read_template(&doc.path, &refr.path) {
-                    let origin = Position { line: 0, character: 0 };
-                    return vec![Location { path: abs, range: EditorRange::new(origin, origin) }];
-                }
-            }
-        }
-        let Some((start, end)) = word_at(&doc.text, offset_at) else {
-            return Vec::new();
-        };
-        let before = &doc.text[..start];
-        if before.ends_with('?') || before.ends_with("<#") || before.ends_with("</#") {
-            return Vec::new();
-        }
-        let name = &doc.text[start..end];
-        // `ns.member` — jump into the imported template.
-        if before.ends_with('.') {
-            let head = &before[..before.len() - 1];
-            if let Some((a_start, a_end)) = word_at(head, head.len()) {
-                let alias = &head[a_start..a_end];
-                if let Some(path) = alias_to_path(&doc.text, alias) {
-                    if let Some((abs, lib_text)) = read_template(&doc.path, &path) {
-                        if let Some((h0, h1)) = find_decl_header(&lib_text, name) {
-                            return vec![Location {
-                                path: abs,
-                                range: EditorRange::new(position(&lib_text, h0), position(&lib_text, h1)),
-                            }];
-                        }
-                    }
-                }
-            }
-            return Vec::new();
-        }
-        let Some((header_start, header_end)) = find_decl_header(&doc.text, name) else {
-            return Vec::new();
-        };
-        vec![Location {
-            path: doc.path.clone(),
-            range: EditorRange::new(position(&doc.text, header_start), position(&doc.text, header_end)),
-        }]
+        definition_locations(doc, at)
     }
 
     /// Resolve the deferred "delete unused declaration" refactoring when the
@@ -286,7 +244,7 @@ impl Providers for FreeMarker {
         let text = clipped(&doc.text);
         let line_starts = line_starts_of(text);
         let mut out = Vec::new();
-        for refr in scan_template_refs(text) {
+        for refr in scan_template_refs(text).iter() {
             let Some((abs, _)) = read_template(&doc.path, &refr.path) else {
                 continue;
             };
@@ -325,6 +283,56 @@ impl Providers for FreeMarker {
     }
 }
 
+/// Documentation comment (`<#-- ... -->`) immediately preceding a declaration.
+fn decl_doc_before(text: &str, decl_start: usize) -> Option<String> {
+    let head = text[..decl_start].trim_end();
+    let body = head.strip_suffix("-->")?;
+    let open = body.rfind("<#--")?;
+    let doc = body[open + 4..].trim();
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc.to_string())
+    }
+}
+
+/// Hover card for a macro, function or variable declaration found at
+/// `text[h0..h1]`, including a preceding `<#-- ... -->` documentation comment.
+fn decl_hover_md(text: &str, h0: usize, h1: usize, word: &str, ns: Option<&str>) -> String {
+    let header = text[h0..h1].trim();
+    let (kind, target) = if header.starts_with("<#function") {
+        (
+            "FreeMarker 自定义函数",
+            match ns {
+                Some(ns) => format!("{ns}.{word}(...)"),
+                None => format!("{word}(...)"),
+            },
+        )
+    } else if header.starts_with("<#macro") {
+        (
+            "FreeMarker 自定义指令",
+            match ns {
+                Some(ns) => format!("<@{ns}.{word}>"),
+                None => format!("<@{word}>"),
+            },
+        )
+    } else if ns.is_some() {
+        ("FreeMarker 命名空间变量", format!("{}.{word}", ns.unwrap_or_default()))
+    } else if header.starts_with("<#global") {
+        ("FreeMarker 全局变量", word.to_string())
+    } else if header.starts_with("<#local") {
+        ("FreeMarker 局部变量", word.to_string())
+    } else {
+        ("FreeMarker 变量", word.to_string())
+    };
+    let mut md = format!("**{kind}** `{target}`\n\n```ftl\n{header}\n```");
+    if let Some(doc) = decl_doc_before(text, h0) {
+        md.push_str("\n\n");
+        md.push_str(&doc);
+    }
+    md
+}
+
 impl HoverProvider for FreeMarker {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         if doc.language != "freemarker" || doc.text.len() > MAX_INTERACTIVE_BYTES {
@@ -342,12 +350,12 @@ impl HoverProvider for FreeMarker {
             return directive_doc(word).map(|md| Hover::new(md).range(range));
         }
         if before.ends_with("<@") {
-            let (header_start, header_end) = find_decl_header(&doc.text, word)?;
-            let header = doc.text[header_start..header_end].trim();
-            let md = format!("**FreeMarker 自定义指令** `<@{word}>`\n\n```ftl\n{header}\n```");
+            let (h0, h1) = find_decl_header(&doc.text, word)?;
+            let md = decl_hover_md(&doc.text, h0, h1, word, None);
             return Some(Hover::new(md).range(range));
         }
-        // `ns.macroName` — documentation from the imported template.
+        // `ns.member` — documentation from the imported template (macro,
+        // function or namespace variable).
         if before.ends_with('.') {
             let head = &before[..before.len() - 1];
             if let Some((a_start, a_end)) = word_at(head, head.len()) {
@@ -355,14 +363,30 @@ impl HoverProvider for FreeMarker {
                 if let Some(path) = alias_to_path(&doc.text, alias) {
                     if let Some((_, lib_text)) = read_template(&doc.path, &path) {
                         if let Some((h0, h1)) = find_decl_header(&lib_text, word) {
-                            let header = lib_text[h0..h1].trim();
-                            let md = format!("**FreeMarker 自定义指令** `<@{word}>`\n\n```ftl\n{header}\n```");
+                            let md = decl_hover_md(&lib_text, h0, h1, word, Some(alias));
                             return Some(Hover::new(md).range(range));
                         }
                     }
                 }
             }
             return None;
+        }
+        // Loop variables and macro/function parameters visible at the caret.
+        if let Some(binding) = scope_bindings_at(&doc.text, offset_at).into_iter().find(|b| b.name == word) {
+            let header = doc.text[binding.header_range.clone()].trim();
+            let (kind, target) = match (binding.kind, binding.function) {
+                (ScopeKind::Loop, _) => ("FreeMarker 循环变量", word.to_string()),
+                (ScopeKind::Param, true) => ("FreeMarker 函数参数", word.to_string()),
+                (ScopeKind::Param, false) => ("FreeMarker 宏参数", word.to_string()),
+            };
+            let md = format!("**{kind}** `{target}`\n\n```ftl\n{header}\n```");
+            return Some(Hover::new(md).range(range));
+        }
+        // A local declaration named in an expression: `${fmt(1)}`,
+        // `${total}`, or its own `<#macro>` / `<#function>` / `<#assign>` header.
+        if let Some((h0, h1)) = find_decl_header(&doc.text, word) {
+            let md = decl_hover_md(&doc.text, h0, h1, word, None);
+            return Some(Hover::new(md).range(range));
         }
         None
     }

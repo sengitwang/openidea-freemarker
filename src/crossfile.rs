@@ -7,7 +7,7 @@ use crate::cache::*;
 // ---- Cross-file navigation (import / include) ------------------------------------
 
 /// A quoted template path inside `<#include "...">` or `<#import "... as ns">`.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TemplateRef {
     /// Byte range of the quoted literal, including the quotes.
     pub(crate) literal: Range<usize>,
@@ -20,14 +20,21 @@ pub(crate) struct TemplateRef {
 }
 
 /// Scan import/include (and namespace) directives for their template paths.
-pub(crate) fn scan_template_refs(text: &str) -> Vec<TemplateRef> {
+/// Results are shared through the scan cache: these directives are consulted
+/// on every completion, hover, definition and diagnostics pass.
+pub(crate) fn scan_template_refs(text: &str) -> Arc<Vec<TemplateRef>> {
+    cached_refs(text)
+}
+cached!(cached_refs, refs, Vec<TemplateRef>, |t| scan_template_refs_raw(clipped(t)));
+
+fn scan_template_refs_raw(text: &str) -> Vec<TemplateRef> {
     let (tags, comments) = &*cached_tags(text);
     let mut out = Vec::new();
     for tag in tags.iter() {
         if tag.closing || !matches!(tag.name.as_str(), "include" | "import" | "namespace") {
             continue;
         }
-        if in_comment(tag.range.start, &comments) {
+        if in_comment(tag.range.start, comments) {
             continue;
         }
         let Some(arg) = tag.argument.clone() else { continue };
@@ -61,12 +68,15 @@ pub(crate) fn scan_template_refs(text: &str) -> Vec<TemplateRef> {
 
 /// `alias` → template path from `<#import "path" as alias>`; later imports
 /// shadow earlier ones, so callers should search from the back.
-pub(crate) fn import_map(text: &str) -> Vec<(String, String)> {
-    scan_template_refs(text)
-        .into_iter()
-        .filter_map(|r| r.alias.map(|(a, _)| (a, r.path)))
-        .collect()
+pub(crate) fn import_map(text: &str) -> Arc<Vec<(String, String)>> {
+    cached_import_map(text)
 }
+cached!(cached_import_map, imports, Vec<(String, String)>, |t| {
+    cached_refs(t)
+        .iter()
+        .filter_map(|r| r.alias.as_ref().map(|(a, _)| (a.clone(), r.path.clone())))
+        .collect()
+});
 
 /// Directory part of an absolute path (either separator style).
 pub(crate) fn parent_dir(path: &str) -> Option<&str> {
@@ -156,7 +166,7 @@ pub(crate) fn read_template(doc_path: &str, rel: &str) -> Option<(String, String
 
 /// The path `alias` is imported from, if this document imports it.
 pub(crate) fn alias_to_path(text: &str, alias: &str) -> Option<String> {
-    import_map(text).into_iter().rev().find(|(a, _)| a == alias).map(|(_, p)| p)
+    import_map(text).iter().rev().find(|(a, _)| a == alias).map(|(_, p)| p.clone())
 }
 
 /// Completion items for template paths inside `<#include>` / `<#import>`.
@@ -167,12 +177,9 @@ pub(crate) fn template_path_items(doc_path: &str, prefix: &str) -> Vec<Completio
     let typed = normalize_rel_path(prefix);
     let dir_prefix = typed.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let globs: Vec<String> = if dir_prefix.is_empty() || dir_prefix.contains("..") {
-        ["**/*.ftl", "**/*.ftlh", "**/*.ftl.html"].iter().map(|g| (*g).to_string()).collect()
+        TEMPLATE_EXTENSIONS.iter().map(|ext| format!("**/*.{ext}")).collect()
     } else {
-        ["*.ftl", "*.ftlh", "*.ftl.html"]
-            .iter()
-            .map(|g| format!("{dir_prefix}/{g}"))
-            .collect()
+        TEMPLATE_EXTENSIONS.iter().map(|ext| format!("{dir_prefix}/*.{ext}")).collect()
     };
     let mut files: Vec<String> = Vec::new();
     for glob in &globs {
@@ -202,16 +209,38 @@ pub(crate) fn template_path_items(doc_path: &str, prefix: &str) -> Vec<Completio
         .collect()
 }
 
-/// Completion items for the macros and functions of another template.
+/// Completion items for the macros, functions and top-level variables of
+/// another template (namespace members).
 pub(crate) fn lib_completion_items(lib_text: &str) -> Vec<CompletionItem> {
     let (tags, _) = &*cached_tags(lib_text);
     let mut out: Vec<CompletionItem> = Vec::new();
     for tag in tags {
-        if tag.closing || !matches!(tag.name.as_str(), "macro" | "function") {
+        if tag.closing {
             continue;
         }
         let Some(arg) = tag.argument.clone() else { continue };
         let raw = lib_text[arg.clone()].trim_start();
+        if matches!(tag.name.as_str(), "assign" | "global") {
+            let name = raw
+                .split(|c: char| c.is_whitespace() || c == '=')
+                .next()
+                .unwrap_or("");
+            if name.is_empty() || !name.bytes().all(is_ident) {
+                continue;
+            }
+            if out.iter().any(|i| i.label == name) {
+                continue;
+            }
+            let body: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let body: String = body.chars().take(60).collect();
+            let mut item = CompletionItem::new(name, CompletionKind::Variable);
+            item.detail = Some(format!("<#{} {}>", tag.name, body));
+            out.push(item);
+            continue;
+        }
+        if !matches!(tag.name.as_str(), "macro" | "function") {
+            continue;
+        }
         let (name, rest) = match raw.find(|c: char| c.is_whitespace() || c == '(') {
             Some(at) => (&raw[..at], raw[at..].trim()),
             None => (raw, ""),
@@ -342,6 +371,13 @@ pub(crate) fn directive_doc(name: &str) -> Option<&'static str> {
         "noescape" => "**`<#noescape>`**\n\n在 `<#escape>` 块内临时关闭转义。",
         "noparse" => "**`<#noparse>` … `</#noparse>`**\n\n原样输出块内内容，不解析其中的 FreeMarker 语法。",
         "items" => "**`<#items as item>` … `</#items>`**\n\n用于 `<#list>` 内部的分段迭代块。",
+        "default" => "**`<#default>`**\n\n`<#switch>` 中没有匹配 `<#case>` 时执行的分支。",
+        "visit" => "**`<#visit node>`**\n\n递归访问 XML/节点树：按节点名查找并调用同名宏（`<#macro name>`），找不到时调用 `<#fallback>`。",
+        "recurse" => "**`<#recurse node>`**\n\n在 `<#visit>` 处理的节点上继续递归访问其子节点。",
+        "fallback" => "**`<#fallback>`**\n\n`<#visit>` 找不到与节点名匹配的宏时输出的回退内容。",
+        "t" | "lt" | "rt" | "nt" => "**`<#t>` / `<#lt>` / `<#rt>` / `<#nt>`**\n\n裁剪输出空白的控制指令：`t` 去掉行首尾空白，`lt`/`rt` 分别去掉左侧/右侧空白，`nt` 不去除。",
+        "autoesc" => "**`<#autoesc>` … `</#autoesc>`**\n\n在块内启用自动转义（依据当前输出格式）。",
+        "noautoesc" => "**`<#noautoesc>` … `</#noautoesc>`**\n\n在块内临时关闭自动转义。",
         _ => return None,
     })
 }
@@ -415,6 +451,52 @@ pub(crate) fn builtin_doc(name: &str) -> Option<&'static str> {
         "number_to_date" => "**`?number_to_date`** — 数字转日期。",
         "number_to_datetime" => "**`?number_to_datetime`** — 数字转日期时间。",
         "number_to_time" => "**`?number_to_time`** — 数字转时间。",
+        "chop_linebreak" => "**`?chop_linebreak`** — 去掉字符串末尾的换行符（`\\n` / `\\r\\n`）。",
+        "left_pad" => "**`?left_pad(length, pad?)`** — 在左侧用空格（或指定字符）填充到指定长度。",
+        "right_pad" => "**`?right_pad(length, pad?)`** — 在右侧用空格（或指定字符）填充到指定长度。",
+        "ensure_starts_with" => "**`?ensure_starts_with(prefix)`** — 若字符串不以指定前缀开头，则補上该前缀。",
+        "remove_beginning" => "**`?remove_beginning(prefix)`** — 删除字符串开头的指定前缀（没有则原样返回）。",
+        "remove_ending" => "**`?remove_ending(suffix)`** — 删除字符串末尾的指定后缀（没有则原样返回）。",
+        "is_datetime" => "**`?is_datetime`** — 值是否为日期时间。",
+        "is_time" => "**`?is_time`** — 值是否为时间（不含日期）。",
+        "is_unknown_date_like" => "**`?is_unknown_date_like`** — 值是否为无法区分日期/时间类型的日期类值。",
+        "is_temporal" => "**`?is_temporal`** — 值是否为 `java.time` 时间对象。",
+        "is_node" => "**`?is_node`** — 值是否为 XML 节点。",
+        "tc" => "**`?tc`** — 以计算机语言格式输出数字和日期，并把 `<`、`>` 等转义为 HTML 安全形式。",
+        "xhtml" => "**`?xhtml`** — XHTML 转义（在 `?html` 基础上额外处理 `'` 等字符）。",
+        "url_path" => "**`?url_path`** — URL 路径段编码（保留 `/`）。",
+        "j_string" => "**`?j_string`** — 输出 Java 字符串字面量（带引号并转义）。",
+        "js_string" => "**`?js_string`** — 输出 JavaScript 字符串字面量（带引号并转义）。",
+        "markup" => "**`?markup`** — 把字符串标记为已转义的标记（输出格式为 HTML/XML 时不再二次转义）。",
+        "no_esc" => "**`?no_esc`** — 输出时不进行转义（仅对自动转义格式有意义）。",
+        "auto_esc" => "**`?auto_esc`** — 输出时使用自动转义。",
+        "api" => "**`?api`** — 取得对象的 Java API（`?api.disabled()` 等；宽限期后默认禁用）。",
+        "has_api" => "**`?has_api`** — 对象是否暴露了 Java API。",
+        "group_by" => "**`?group_by(field)`** — 按子变量把序列分组成哈希（键为字段值）。",
+        "unique" => "**`?unique`** — 去除序列中的重复元素，保留首次出现。",
+        "take" => "**`?take(count)`** — 取序列的前 `count` 个元素。",
+        "drop" => "**`?drop(count)`** — 丢弃序列的前 `count` 个元素。",
+        "sum" => "**`?sum`** — 序列中所有数字之和。",
+        "switch" => "**`?switch(case1, result1, ... , default)`** — 按值选择多个候选结果之一。",
+        "seq_last_index_of" => "**`?seq_last_index_of(value)`** — 元素在序列中最后一次出现的位置，找不到返回 -1。",
+        "keep_after" => "**`?keep_after(substring)`** — 保留第一次出现的指定子串之后的部分。",
+        "keep_before" => "**`?keep_before(substring)`** — 保留第一次出现的指定子串之前的部分。",
+        "keep_after_last" => "**`?keep_after_last(substring)`** — 保留最后一次出现的指定子串之后的部分。",
+        "keep_before_last" => "**`?keep_before_last(substring)`** — 保留最后一次出现的指定子串之前的部分。",
+        "iso_utc" => "**`?iso_utc`** — 以 ISO 8601 UTC 格式输出日期时间。",
+        "iso_utc_noloc" => "**`?iso_utc_noloc`** — 以不带时区标记的 ISO 8601 UTC 格式输出日期时间。",
+        "iso_local" => "**`?iso_local`** — 以 ISO 8601 本地时间格式输出日期时间。",
+        "utc" => "**`?utc`** — 把日期时间转换为 UTC 时区输出。",
+        "node_name" => "**`?node_name`** — XML 节点的名称。",
+        "node_type" => "**`?node_type`** — XML 节点的类型（element、text、comment 等）。",
+        "children" => "**`?children`** — XML 节点的所有子节点。",
+        "parent" => "**`?parent`** — XML 节点的父节点（根节点返回自身）。",
+        "ancestors" => "**`?ancestors`** — XML 节点的所有祖先节点。",
+        "next_sibling" => "**`?next_sibling`** — XML 节点的下一个兄弟节点。",
+        "previous_sibling" => "**`?previous_sibling`** — XML 节点的上一个兄弟节点。",
+        "root" => "**`?root`** — 从 XML 节点向上找到根节点。",
+        "long" => "**`?long`** — 把数字四舍五入并转为长整型（也可用于格式化）。",
+        "double" => "**`?double`** — 把数字转为浮点数（也可用于格式化）。",
         _ => return None,
     })
 }

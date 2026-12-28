@@ -11,6 +11,21 @@ pub(crate) fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Template file extensions handled by this plugin (single source for event
+/// filtering and cross-file globs).
+pub(crate) const TEMPLATE_EXTENSIONS: &[&str] = &["ftl", "ftlh", "ftl.html"];
+
+/// Whether `path` is a FreeMarker template according to `TEMPLATE_EXTENSIONS`.
+pub(crate) fn is_freemarker_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    TEMPLATE_EXTENSIONS.iter().any(|ext| {
+        let suffix_len = ext.len() + 1;
+        b.len() > suffix_len
+            && b[b.len() - suffix_len] == b'.'
+            && b[b.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    })
+}
+
 /// A UTF-8 prefix of `text` no longer than `MAX_SYNTAX_BYTES`. Oversized
 /// templates are processed from the start instead of losing all highlighting,
 /// structure and navigation at once.

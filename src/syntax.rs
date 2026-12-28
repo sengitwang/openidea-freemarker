@@ -8,14 +8,72 @@ use crate::cache::*;
 pub(crate) struct TokenBuilder<'a> {
     pub(crate) text: &'a str,
     out: Vec<Token>,
+    limit: usize,
 }
 
 impl<'a> TokenBuilder<'a> {
+    fn new(text: &'a str, limit: usize) -> Self {
+        TokenBuilder { text, out: Vec::new(), limit }
+    }
+
+    fn full(&self) -> bool {
+        self.out.len() >= self.limit
+    }
+
     fn push(&mut self, range: Range<usize>, kind: Highlight) {
+        if self.full() {
+            return;
+        }
         if range.start < range.end && range.end <= self.text.len() {
             self.out.push(Token { range, kind });
         }
     }
+}
+
+/// Find the closing delimiter (`>` for tags, `}` for interpolations, `)` for
+/// calls) starting at `start`, skipping quoted strings (with `\` escapes) and
+/// anything nested inside `()` / `[]` / `{}`. Returns `None` when the document
+/// ends first. A closing delimiter at bracket depth 0 always terminates, so
+/// `${ {"k": 1} }` stops at the outer `}` while `${f(")")}` ignores the quoted
+/// parenthesis.
+pub(crate) fn find_close(text: &str, start: usize, closer: u8) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = start;
+    let mut quote = 0u8;
+    let mut depth = 0i32;
+    while i < b.len() {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+                i += 1;
+                continue;
+            }
+            if c != b'\n' && c != b'\r' {
+                i += 1;
+                continue;
+            }
+            // FreeMarker string literals cannot span lines: an unterminated
+            // literal recovers at the end of its line instead of swallowing
+            // the rest of the document.
+            quote = 0;
+        }
+        if c == closer && depth <= 0 {
+            return Some(i);
+        }
+        match c {
+            b'"' | b'\'' => quote = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// A parsed FreeMarker tag, used for structure view and folding.
@@ -48,19 +106,19 @@ pub(crate) fn scan_tags(text: &str) -> (Vec<Tag>, Vec<Range<usize>>) {
             i = end;
             continue;
         }
-        let (open_len, closer) = if text[i..].starts_with("</#") {
-            (3, ">")
+        let open_len = if text[i..].starts_with("</#") {
+            3
         } else if text[i..].starts_with("<#") {
-            (2, ">")
+            2
         } else {
-            (0, "")
+            0
         };
         if open_len == 0 {
             i += 1;
             continue;
         }
         let body_start = i + open_len;
-        let body_end = text[body_start..].find(closer).map(|p| body_start + p).unwrap_or(b.len());
+        let body_end = find_close(text, body_start, b'>').unwrap_or(b.len());
         let mut j = body_start;
         while j < body_end && b[j].is_ascii_whitespace() {
             j += 1;
@@ -102,15 +160,36 @@ pub(crate) fn scan_tags(text: &str) -> (Vec<Tag>, Vec<Range<usize>>) {
     (tags, comments)
 }
 
-/// Lex a whole document into flat highlight tokens.
+/// Lex a whole document into flat highlight tokens (capped at `MAX_SYNTAX_TOKENS`).
 pub(crate) fn lex(text: &str) -> Vec<Token> {
+    lex_limited(text, MAX_SYNTAX_TOKENS)
+}
+
+/// Lex at most `limit` tokens, stopping as soon as the budget is spent so
+/// semantic tokens / highlighting never allocate far more than they keep.
+pub(crate) fn lex_limited(text: &str, limit: usize) -> Vec<Token> {
     let b = text.as_bytes();
-    let mut out = TokenBuilder { text, out: Vec::new() };
+    let mut out = TokenBuilder::new(text, limit);
     let mut i = 0;
-    while i < b.len() {
+    while i < b.len() && !out.full() {
         // Markers are ASCII bytes, so slicing `text[i..]` is only done at a
         // char boundary; arbitrary bytes (multi-byte UTF-8) just advance.
         let c = b[i];
+        // `<@macro ...>` and `</@macro>` calls: the macro name (and an
+        // optional namespace prefix) is highlighted like a function call.
+        if c == b'<' && (text[i..].starts_with("<@") || text[i..].starts_with("</@")) {
+            let closing = text[i..].starts_with("</@");
+            let open_len = if closing { 3 } else { 2 };
+            let body_start = i + open_len;
+            let body_end = find_close(text, body_start, b'>').unwrap_or(b.len());
+            out.push(i..body_start, Highlight::Tag);
+            lex_call(text, body_start, body_end, &mut out, closing);
+            if body_end < b.len() {
+                out.push(body_end..(body_end + 1).min(b.len()), Highlight::Tag);
+            }
+            i = (body_end + 1).min(b.len());
+            continue;
+        }
         let (open_len, closer, directive) = if c == b'<' {
             if text[i..].starts_with("<#--") {
                 let end = text[i + 4..].find("-->").map(|p| i + 4 + p + 3).unwrap_or(b.len());
@@ -119,40 +198,87 @@ pub(crate) fn lex(text: &str) -> Vec<Token> {
                 continue;
             }
             if text[i..].starts_with("</#") {
-                (3, ">", true)
+                (3, b'>', true)
             } else if text[i..].starts_with("<#") {
-                (2, ">", true)
+                (2, b'>', true)
             } else {
-                (0, "", false)
+                (0, 0u8, false)
             }
         } else if c == b'$' && text[i..].starts_with("${") {
-            (2, "}", false)
+            (2, b'}', false)
         } else if c == b'#' && text[i..].starts_with("#{") {
-            (2, "}", false)
+            (2, b'}', false)
         } else {
-            (0, "", false)
+            (0, 0u8, false)
         };
         if open_len == 0 {
             i += 1;
             continue;
         }
         let body_start = i + open_len;
-        let body_end = text[body_start..].find(closer).map(|p| body_start + p).unwrap_or(b.len());
+        let body_end = find_close(text, body_start, closer).unwrap_or(b.len());
         out.push(i..body_start, Highlight::Tag);
         lex_expr(text, body_start, body_end, &mut out, directive);
         if body_end < b.len() {
-            out.push(body_end..(body_end + closer.len()).min(b.len()), Highlight::Tag);
+            out.push(body_end..(body_end + 1).min(b.len()), Highlight::Tag);
         }
-        i = (body_end + closer.len()).min(b.len());
+        i = (body_end + 1).min(b.len());
     }
     out.out
 }
 
-pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuilder, directive: bool) {
+/// Highlight a macro call tag body: `name` / `ns.name` as function calls and,
+/// for opening tags, the arguments (named attribute names become keywords).
+fn lex_call(text: &str, start: usize, end: usize, out: &mut TokenBuilder, closing: bool) {
     let b = text.as_bytes();
     let mut i = start;
+    while i < end && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    while i < end && is_ident(b[i]) {
+        i += 1;
+    }
+    if i > name_start {
+        out.push(name_start..i, Highlight::FunctionCall);
+        if !closing && i < end && b[i] == b'.' {
+            out.push(i..i + 1, Highlight::Punctuation);
+            i += 1;
+            let member_start = i;
+            while i < end && is_ident(b[i]) {
+                i += 1;
+            }
+            if i > member_start {
+                out.push(member_start..i, Highlight::FunctionCall);
+            }
+        }
+    }
+    if !closing && i < end {
+        lex_expr_mode(text, i, end, out, false, true);
+    }
+}
+
+pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuilder, directive: bool) {
+    lex_expr_mode(text, start, end, out, directive, false);
+}
+
+/// Shared expression lexer. With `directive` the first word is the directive
+/// keyword; with `named_args` an identifier starting a top-level argument
+/// (`w=1`) is highlighted as a keyword.
+fn lex_expr_mode(
+    text: &str,
+    start: usize,
+    end: usize,
+    out: &mut TokenBuilder,
+    directive: bool,
+    named_args: bool,
+) {
+    let b = text.as_bytes();
+    let end = end.min(b.len());
+    let mut i = start;
     let mut first_word = true;
-    while i < end {
+    let mut depth = 0i32;
+    while i < end && !out.full() {
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
@@ -179,8 +305,29 @@ pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuil
         }
         if c.is_ascii_digit() {
             let s = i;
-            while i < end && (b[i].is_ascii_digit() || b[i] == b'.') {
+            while i < end && b[i].is_ascii_digit() {
                 i += 1;
+            }
+            // At most one fractional part (`1.5`); `1..2` leaves the dots as
+            // punctuation and `1.2.3` is a number followed by `.` and another.
+            if i + 1 < end && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < end && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Scientific notation (`1e-3`, `2E+5`).
+            if i < end && (b[i] == b'e' || b[i] == b'E') {
+                let mut k = i + 1;
+                if k < end && (b[k] == b'+' || b[k] == b'-') {
+                    k += 1;
+                }
+                if k < end && b[k].is_ascii_digit() {
+                    while k < end && b[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    i = k;
+                }
             }
             out.push(s..i, Highlight::Number);
             first_word = false;
@@ -192,7 +339,19 @@ pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuil
                 i += 1;
             }
             let word = &text[s..i];
-            let kind = if directive && first_word {
+            // Named macro-call arguments (`w=1`, `h=2`) at top level. A single
+            // `=` at bracket depth 0 is an assignment to the formal parameter;
+            // `==`, `!=`, `<=`, `>=` are comparisons.
+            let named_attr = named_args && depth == 0 && {
+                let mut j = i;
+                while j < end && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                b.get(j) == Some(&b'=')
+                    && b.get(j + 1) != Some(&b'=')
+                    && !matches!(b.get(j.wrapping_sub(1)), Some(b'!') | Some(b'<') | Some(b'>'))
+            };
+            let kind = if (directive && first_word) || named_attr {
                 Highlight::Keyword
             } else if DIRECTIVES.contains(&word) || KEYWORDS.contains(&word) {
                 Highlight::Keyword
@@ -206,7 +365,9 @@ pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuil
         if c == b'?' {
             let s = i;
             i += 1;
-            while i < end && (is_ident(b[i]) || b[i] == b'?') {
+            // Chained built-ins (`?trim?upper_case`) are separate calls, so
+            // hover / semantic tokens / signatures apply to each `?name`.
+            while i < end && is_ident(b[i]) {
                 i += 1;
             }
             if i > s + 1 {
@@ -219,6 +380,11 @@ pub(crate) fn lex_expr(text: &str, start: usize, end: usize, out: &mut TokenBuil
         }
         if b"()[]{}.,;:".contains(&c) {
             out.push(i..i + 1, Highlight::Punctuation);
+            match c {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
             i += 1;
             continue;
         }
@@ -274,7 +440,11 @@ pub(crate) fn structure(text: &str) -> (Vec<Symbol>, Vec<Fold>) {
             let raw = &text[arg.clone()];
             let lead = raw.len() - raw.trim_start().len();
             let name_part = raw.trim_start();
-            let token_len = name_part.find(char::is_whitespace).unwrap_or(name_part.len());
+            // The name ends at whitespace, the parameter list of a macro
+            // (`card(a, b)`) or an assignment operator (`x=1`).
+            let token_len = name_part
+                .find(|c: char| c.is_whitespace() || c == '(' || c == '=')
+                .unwrap_or(name_part.len());
             if token_len == 0 {
                 return None;
             }

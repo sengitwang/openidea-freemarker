@@ -17,6 +17,8 @@ pub(crate) struct ScanCache {
     pub(crate) calls: Option<Arc<Vec<MacroCall>>>,
     pub(crate) structure: Option<Arc<(Vec<Symbol>, Vec<Fold>)>>,
     pub(crate) problems: Option<Arc<Vec<Problem>>>,
+    pub(crate) refs: Option<Arc<Vec<TemplateRef>>>,
+    pub(crate) imports: Option<Arc<Vec<(String, String)>>>,
 }
 
 /// Small LRU: diagnostics additionally parses up to 8 included templates, so

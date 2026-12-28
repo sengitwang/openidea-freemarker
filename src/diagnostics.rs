@@ -8,7 +8,8 @@ use crate::cache::*;
 
 /// Directives that open a block which must be closed with `</#name>`.
 pub(crate) const BLOCK_TAGS: &[&str] = &[
-    "if", "list", "macro", "function", "compress", "attempt", "switch", "escape", "noparse", "items",
+    "if", "list", "macro", "function", "compress", "attempt", "switch", "escape", "noescape",
+    "noparse", "autoesc", "noautoesc", "items",
 ];
 /// Branch directives that only make sense inside a specific open block.
 pub(crate) const BRANCH_TAGS: &[&str] = &["else", "elseif", "case", "default", "recover"];
@@ -140,11 +141,26 @@ pub(crate) struct MacroCall {
 /// Scan macro call sites `<@name ...>` / `<@ns.name ...>` outside comments.
 pub(crate) fn macro_calls(text: &str, comments: &[Range<usize>]) -> Vec<MacroCall> {
     let b = text.as_bytes();
+    let (tags, _) = &*cached_tags(text);
+    let interps = cached_interps(text);
+    // `<@...` inside a directive tag or interpolation can only be string
+    // content (`<#assign s = "<@box/>">`), not a macro call.
+    let inside_expression = |at: usize| -> bool {
+        let ti = tags.partition_point(|t| t.range.start <= at);
+        if ti > 0 && at < tags[ti - 1].range.end {
+            return true;
+        }
+        let ii = interps.partition_point(|x| x.range.start <= at);
+        ii > 0 && at < interps[ii - 1].range.end
+    };
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(pos) = text[from..].find("<@") {
         let at = from + pos;
         from = at + 2;
+        if inside_expression(at) {
+            continue;
+        }
         // The name starts right after `<@` and ends at a non-identifier.
         let first = match b.get(at + 2) {
             Some(c) if is_ident(*c) && !c.is_ascii_digit() => at + 2,
@@ -215,9 +231,21 @@ pub(crate) fn macro_calls(text: &str, comments: &[Range<usize>]) -> Vec<MacroCal
 /// Parameters of a `<#macro name ...>` declaration header: `(required,
 /// optional)` names. Handles both `<#macro m(a, b = 1)>` and `<#macro m a b>`.
 pub(crate) fn macro_params_decl(header: &str, name: &str) -> (Vec<String>, Vec<String>) {
-    let after_name = match header.find(name).map(|p| p + name.len()) {
-        Some(p) => &header[p..],
-        None => return (Vec::new(), Vec::new()),
+    // `header` is the whole tag (`<#macro name ...>`). Skip the directive
+    // keyword first: searching for `name` from the start would match letters
+    // inside `macro`/`function` for short names like `a`, `f` or `o`.
+    let trimmed = header.trim_start();
+    let after_kw = match trimmed.strip_prefix("<#") {
+        Some(rest) => match rest.find(char::is_whitespace) {
+            Some(at) => &rest[at..],
+            None => "",
+        },
+        None => trimmed,
+    }
+    .trim_start();
+    let after_name = match after_kw.strip_prefix(name) {
+        Some(rest) if rest.as_bytes().first().is_none_or(|c| !is_ident(*c)) => rest,
+        _ => return (Vec::new(), Vec::new()),
     };
     let mut required = Vec::new();
     let mut optional = Vec::new();
@@ -237,28 +265,21 @@ pub(crate) fn macro_params_decl(header: &str, name: &str) -> (Vec<String>, Vec<S
         }
     };
     if let Some(open) = after_name.find('(') {
-        let close = after_name[open + 1..].find(')').map(|p| open + 1 + p).unwrap_or(after_name.len());
-        // Split on top-level commas only (defaults may hold nested parens).
-        let body = &after_name[open + 1..close];
-        let mut depth = 0i32;
-        let mut start = 0usize;
-        let bb = body.as_bytes();
-        for (i, &c) in bb.iter().enumerate() {
-            match c {
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth -= 1,
-                b',' if depth == 0 => {
-                    push(&body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
+        let rest = &after_name[open + 1..];
+        // Matching `)` is nesting- and string-aware, so default values like
+        // `a = f(1)` or `s = ")"` do not end the parameter list early.
+        let close = find_close(rest, 0, b')').unwrap_or(rest.len());
+        let body = &rest[..close];
+        // Split on top-level commas only (defaults may hold nested calls).
+        for (s, e) in split_top_level(body) {
+            push(&body[s..e]);
         }
-        push(&body[start..]);
     } else {
-        for token in after_name.split_whitespace() {
-            // The closing `>` rides on the last token (`<#macro m a b>`).
-            let token = token.split('>').next().unwrap_or(token);
+        // Bare form `<#macro m a b>`: the closing `>` / `/>` rides on the
+        // last token.
+        let raw = after_name.trim().trim_end_matches('/');
+        let raw = raw.strip_suffix('>').unwrap_or(raw);
+        for token in raw.split_whitespace() {
             push(token);
         }
     }
@@ -315,6 +336,141 @@ pub(crate) fn call_attrs(text: &str, arg: Range<usize>) -> Vec<(String, Range<us
         i += 1;
     }
     out
+}
+
+/// Check `?builtin` uses in `text[range]` outside string literals, reporting
+/// unknown built-ins (with a nearest-name fix) and unsafe dynamic evaluation.
+fn check_builtins(text: &str, range: Range<usize>, out: &mut Vec<Problem>) {
+    let end = range.end.min(text.len());
+    let b = text.as_bytes();
+    let mut i = range.start.min(end);
+    let mut quote = 0u8;
+    while i < end {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' {
+                i = (i + 2).min(end);
+                continue;
+            }
+            if c == quote || c == b'\n' || c == b'\r' {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if c == b'?' && i + 1 < end && b[i + 1].is_ascii_alphabetic() {
+            let s = i + 1;
+            let mut e = s;
+            while e < end && is_ident(b[e]) {
+                e += 1;
+            }
+            let word = &text[s..e];
+            let abs = s..e;
+            if matches!(word, "eval" | "new" | "interpret") {
+                out.push(Problem {
+                    range: abs,
+                    severity: Severity::Warning,
+                    message: format!("`?{word}` 会动态执行模板或表达式，存在注入风险，仅应对可信内容使用"),
+                    code: "unsafe-builtin",
+                    fix: None,
+                });
+            } else if !BUILTINS.contains(&word) {
+                let suggestion = nearest(word, BUILTINS);
+                let mut message = format!("未知的内建函数 `?{word}`");
+                if let Some(x) = suggestion {
+                    message.push_str(&format!("，是否输入了 `?{x}`？"));
+                }
+                out.push(Problem {
+                    range: abs.clone(),
+                    severity: Severity::Warning,
+                    message,
+                    code: "unknown-builtin",
+                    fix: suggestion.map(|x| Fix::Replace { range: abs, text: x.to_string() }),
+                });
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Number of positional arguments in a macro call body (top-level segments
+/// that are not named `w=1` arguments); the trailing `/` of a self-closing
+/// call is not an argument.
+pub(crate) fn positional_arg_count(text: &str, arg: &Range<usize>) -> usize {
+    let raw = &text[arg.clone()];
+    let body = raw.trim_end();
+    let body = body.strip_suffix('/').unwrap_or(body);
+    split_top_level(body)
+        .into_iter()
+        .filter(|(s, e)| {
+            let seg = body[*s..*e].trim();
+            !seg.is_empty() && !has_top_level_equals(seg)
+        })
+        .count()
+}
+
+/// Validate a macro call against its declared parameters: unknown named
+/// arguments and missing required parameters. Positional arguments satisfy
+/// the required parameters in declaration order.
+fn check_call_parameters(
+    call: &MacroCall,
+    text: &str,
+    required: &[String],
+    optional: &[String],
+    arg: &Range<usize>,
+    out: &mut Vec<Problem>,
+) {
+    let label = match &call.ns {
+        Some(ns) => format!("<@{ns}.{}>", call.name),
+        None => format!("<@{}>", call.name),
+    };
+    let attrs = call_attrs(text, arg.clone());
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, range) in &attrs {
+        if seen.contains(&name.as_str()) {
+            out.push(Problem {
+                range: range.clone(),
+                severity: Severity::Warning,
+                message: format!("`{label}` 的参数 `{name}` 重复传入"),
+                code: "duplicate-macro-arg",
+                fix: None,
+            });
+        } else {
+            seen.push(name.as_str());
+        }
+        if !required.iter().any(|x| x == name) && !optional.iter().any(|x| x == name) {
+            out.push(Problem {
+                range: range.clone(),
+                severity: Severity::Warning,
+                message: format!("`{label}` 没有参数 `{name}`"),
+                code: "unknown-macro-param",
+                fix: None,
+            });
+        }
+    }
+    let positional = positional_arg_count(text, arg);
+    let missing: Vec<&str> = required
+        .iter()
+        .enumerate()
+        .filter(|(idx, r)| *idx >= positional && !attrs.iter().any(|(n, _)| n == *r))
+        .map(|(_, r)| r.as_str())
+        .collect();
+    if !missing.is_empty() {
+        out.push(Problem {
+            range: call.name_range.clone(),
+            severity: Severity::Warning,
+            message: format!("`{label}` 缺少必需参数 {}", missing.join(", ")),
+            code: "missing-macro-param",
+            fix: None,
+        });
+    }
 }
 
 /// Line index of a byte offset.
@@ -418,6 +574,68 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
                         }
                     }
                 }
+                let mut seen_params: Vec<String> = Vec::new();
+                for (param, p_range) in param_ranges(text, tag) {
+                    if seen_params.iter().any(|p| *p == param) {
+                        out.push(Problem {
+                            range: p_range,
+                            severity: Severity::Warning,
+                            message: format!("参数 `{param}` 重复声明"),
+                            code: "duplicate-param",
+                            fix: None,
+                        });
+                    } else {
+                        seen_params.push(param);
+                    }
+                }
+            }
+            if matches!(name, "list" | "items") {
+                let mut seen_vars: Vec<String> = Vec::new();
+                for (var, v_range) in loop_var_ranges(text, tag) {
+                    if seen_vars.iter().any(|v| *v == var) {
+                        out.push(Problem {
+                            range: v_range,
+                            severity: Severity::Warning,
+                            message: format!("循环变量 `{var}` 重复声明"),
+                            code: "duplicate-loop-var",
+                            fix: None,
+                        });
+                    } else {
+                        seen_vars.push(var);
+                    }
+                }
+            }
+            match name {
+                "break" | "continue"
+                    if !stack.iter().any(|(open, _)| *open == "list" || *open == "items") =>
+                {
+                    out.push(Problem {
+                        range: tag.name_range.clone(),
+                        severity: Severity::Error,
+                        message: format!("`<#{name}>` 只能在 `<#list>` 或 `<#items>` 内使用"),
+                        code: "break-outside-loop",
+                        fix: None,
+                    });
+                }
+                "nested" if !stack.iter().any(|(open, _)| *open == "macro") => {
+                    out.push(Problem {
+                        range: tag.name_range.clone(),
+                        severity: Severity::Error,
+                        message: "`<#nested>` 只能在 `<#macro>` 内使用".into(),
+                        code: "nested-outside-macro",
+                        fix: None,
+                    });
+                }
+                "return" if !stack.iter().any(|(open, _)| *open == "macro" || *open == "function") => {
+                    out.push(Problem {
+                        range: tag.name_range.clone(),
+                        severity: Severity::Error,
+                        message: "`<#return>` 只能在 `<#macro>` 或 `<#function>` 内使用".into(),
+                        code: "return-outside-callable",
+                        fix: None,
+                    });
+                }
+                _ => {}
             }
             continue;
         }
@@ -450,23 +668,17 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
     }
 
     // Imports with an alias that is never used as `alias.` are dead weight;
-    // the fix removes the whole directive.
-    for refr in scan_template_refs(text) {
-        let Some((alias, alias_range)) = refr.alias else { continue };
-        let pat = format!("{alias}.");
-        let mut used = false;
-        let mut from = 0;
-        while let Some(pos) = text[from..].find(&pat) {
-            let at = from + pos;
-            if !in_comment(at, &comments) && !(refr.tag.start <= at && at < refr.tag.end) {
-                used = true;
-                break;
-            }
-            from = at + pat.len();
-        }
+    // the fix removes the whole directive. Uses are looked up in real code
+    // only (tags, calls, interpolations), never in comments or strings.
+    for refr in scan_template_refs(text).iter() {
+        let Some((alias, alias_range)) = refr.alias.as_ref() else { continue };
+        let used = code_word_occurrences(text, alias).iter().any(|(at, end)| {
+            text.as_bytes().get(*end) == Some(&b'.')
+                && !(refr.tag.start <= *at && *at < refr.tag.end)
+        });
         if !used {
             out.push(Problem {
-                range: alias_range,
+                range: alias_range.clone(),
                 severity: Severity::Warning,
                 message: format!("`<#import>` 的命名空间 `{alias}` 未被使用"),
                 code: "unused-import",
@@ -530,33 +742,7 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
         if required.is_empty() && optional.is_empty() {
             continue;
         }
-        let attrs = call_attrs(text, arg.clone());
-        for (name, range) in &attrs {
-            if !required.iter().any(|x| x == name) && !optional.iter().any(|x| x == name) {
-                out.push(Problem {
-                    range: range.clone(),
-                    severity: Severity::Warning,
-                    message: format!("`<@{}>` 没有参数 `{}`", call.name, name),
-                    code: "unknown-macro-param",
-                    fix: None,
-                });
-            }
-        }
-        let missing: Vec<&str> = required
-            .iter()
-            .filter(|r| !attrs.iter().any(|(n, _)| n == *r))
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
-            let list = missing.join(", ");
-            out.push(Problem {
-                range: call.name_range.clone(),
-                severity: Severity::Warning,
-                message: format!("`<@{}>` 缺少必需参数 {}", call.name, list),
-                code: "missing-macro-param",
-                fix: None,
-            });
-        }
+        check_call_parameters(call, text, &required, &optional, arg, &mut out);
     }
 
     for interp in cached_interps(text).iter() {
@@ -573,101 +759,48 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
             });
             continue;
         }
-        let body = &text[interp.body.clone()];
-        let bb = body.as_bytes();
-        let mut i = 0;
-        let mut quote = 0u8;
-        while i < bb.len() {
-            let c = bb[i];
-            if quote != 0 {
-                if c == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if c == quote {
-                    quote = 0;
-                }
-                i += 1;
-                continue;
+        check_builtins(text, interp.body.clone(), &mut out);
+    }
+
+    // `?builtin` checks also cover expressions inside directive tags
+    // (`<#if x?uppercase>`, `<#assign a = s?uppercas>`), skipping strings.
+    for tag in tags.iter() {
+        if tag.closing || in_comment(tag.range.start, comments) {
+            continue;
+        }
+        if let Some(arg) = &tag.argument {
+            check_builtins(text, arg.clone(), &mut out);
+        }
+    }
+    // Macro call tags (`<@box label=s?uppercase>`) are not in `tags`.
+    for call in calls.iter() {
+        if let Some(arg) = &call.arg {
+            if !in_comment(arg.start, comments) {
+                check_builtins(text, arg.clone(), &mut out);
             }
-            if c == b'"' || c == b'\'' {
-                quote = c;
-                i += 1;
-                continue;
-            }
-            if c == b'?' && i + 1 < bb.len() && bb[i + 1].is_ascii_alphabetic() {
-                let s = i + 1;
-                let mut e = s;
-                while e < bb.len() && is_ident(bb[e]) {
-                    e += 1;
-                }
-                let word = &body[s..e];
-                let abs = interp.body.start + s..interp.body.start + e;
-                if matches!(word, "eval" | "new" | "interpret") {
-                    out.push(Problem {
-                        range: abs,
-                        severity: Severity::Warning,
-                        message: format!("`?{word}` 会动态执行模板或表达式，存在注入风险，仅应对可信内容使用"),
-                        code: "unsafe-builtin",
-                        fix: None,
-                    });
-                    i = e;
-                    continue;
-                }
-                if !BUILTINS.contains(&word) {
-                    let suggestion = nearest(word, BUILTINS);
-                    let mut message = format!("未知的内建函数 `?{word}`");
-                    if let Some(x) = suggestion {
-                        message.push_str(&format!("，是否输入了 `?{x}`？"));
-                    }
-                    out.push(Problem {
-                        range: abs.clone(),
-                        severity: Severity::Warning,
-                        message,
-                        code: "unknown-builtin",
-                        fix: suggestion.map(|x| Fix::Replace { range: abs, text: x.to_string() }),
-                    });
-                }
-                i = e;
-                continue;
-            }
-            i += 1;
         }
     }
 
-    // Macros and functions declared but never used in this document.
+    // Macros and functions declared but never used in this document. Uses
+    // are matched against the cached call / code scanner, so occurrences in
+    // comments, strings and plain text do not count.
     for (name, name_range, header, kind) in declared {
         let used = if kind == "macro" {
-            let pat = format!("<@{name}");
-            let mut from = 0;
-            let mut found = false;
-            while let Some(pos) = text[from..].find(&pat) {
-                let at = from + pos;
-                let after = at + pat.len();
-                if text.as_bytes().get(after).is_none_or(|c| !is_ident(*c)) {
-                    found = true;
-                    break;
-                }
-                from = at + pat.len();
-            }
-            found
+            calls.iter().any(|c| c.ns.is_none() && c.name == name)
         } else {
-            let pat = format!("{name}(");
-            let mut from = 0;
-            let mut found = false;
-            while let Some(pos) = text[from..].find(&pat) {
-                let at = from + pos;
-                let boundary_ok = at == 0 || {
-                    let prev = text.as_bytes()[at - 1];
-                    !(is_ident(prev) || prev == b'.')
-                };
-                if boundary_ok && !(header.start <= at && at < header.end) {
-                    found = true;
-                    break;
+            code_word_occurrences(text, &name).iter().any(|(at, end)| {
+                if (header.start <= *at && *at < header.end)
+                    || (*at > 0 && text.as_bytes()[at - 1] == b'.')
+                {
+                    return false;
                 }
-                from = at + pat.len();
-            }
-            found
+                let b = text.as_bytes();
+                let mut j = *end;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                b.get(j) == Some(&b'(')
+            })
         };
         if !used {
             let what = if kind == "macro" { "宏" } else { "函数" };
@@ -700,33 +833,118 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
 pub(crate) fn problems_in(path: &str, text: &str) -> Vec<Problem> {
     let text = clipped(text);
     let mut out = (*cached_problems(text)).clone();
-    let included: Vec<String> = scan_template_refs(text)
-        .into_iter()
+    let refs = scan_template_refs(text);
+    let included: Vec<String> = refs
+        .iter()
         .filter(|r| r.alias.is_none())
-        .map(|r| r.path)
+        .map(|r| r.path.clone())
         .take(8)
         .collect();
-    if included.is_empty() || !out.iter().any(|p| p.code == "unknown-macro-call") {
+    if !included.is_empty() && out.iter().any(|p| p.code == "unknown-macro-call") {
+        // Read each included template once and harvest its declared names
+        // once, instead of repeating file IO plus a full-text scan per
+        // unknown call.
+        let declared: Vec<Option<Vec<String>>> = included
+            .iter()
+            .map(|rel| {
+                read_template(path, rel)
+                    .map(|(_, lib)| cached_structure(&lib).0.iter().map(|s| s.name.clone()).collect())
+            })
+            .collect();
+        out.retain(|p| {
+            if p.code != "unknown-macro-call" {
+                return true;
+            }
+            let name = &text[p.range.clone()];
+            declared
+                .iter()
+                .any(|opt| opt.as_ref().is_none_or(|names| !names.iter().any(|n| n == name)))
+        });
+    }
+
+    // Project-aware checks need the document path. Outside an open project
+    // (standalone files, unit-test snippets) they are skipped so relative
+    // template paths never produce noise.
+    if refs.is_empty() || project_of(path).is_none() {
         return out;
     }
-    // Read each included template once and harvest its declared names once,
-    // instead of repeating file IO plus a full-text scan per unknown call.
-    let declared: Vec<Option<Vec<String>>> = included
-        .iter()
-        .map(|rel| {
-            read_template(path, rel)
-                .map(|(_, lib)| cached_structure(&lib).0.iter().map(|s| s.name.clone()).collect())
-        })
-        .collect();
-    out.retain(|p| {
-        if p.code != "unknown-macro-call" {
-            return true;
+    let (_, comments) = &*cached_tags(text);
+    let ignore = ignore_line_pairs(text, comments);
+    let suppressed = |at: usize| -> bool {
+        if ignore.is_empty() {
+            return false;
         }
-        let name = &text[p.range.clone()];
-        declared
-            .iter()
-            .any(|opt| opt.as_ref().is_none_or(|names| !names.iter().any(|n| n == name)))
-    });
+        let line = line_index(text, at);
+        ignore.iter().any(|(a, b)| line >= *a && line <= *b)
+    };
+    // Resolve every referenced template at most once (capped at 8 reads) and
+    // report references to files that cannot be found.
+    let mut libs: std::collections::HashMap<String, Option<(String, String)>> = std::collections::HashMap::new();
+    for refr in refs.iter() {
+        if !libs.contains_key(&refr.path) {
+            if libs.len() >= 8 {
+                continue;
+            }
+            libs.insert(refr.path.clone(), read_template(path, &refr.path));
+        }
+        if matches!(libs.get(&refr.path), Some(None)) && !suppressed(refr.literal.start) {
+            out.push(Problem {
+                range: refr.literal.clone(),
+                severity: Severity::Warning,
+                message: format!("模板文件 `{}` 不存在或无法读取", refr.path),
+                code: "missing-template",
+                fix: None,
+            });
+        }
+    }
+
+    // `<@ns.member>`: check that the imported template actually declares the
+    // macro/function (with a nearest-name suggestion) and validate its call
+    // parameters against the imported declaration.
+    let imports = import_map(text);
+    for call in cached_calls(text, comments).iter() {
+        let Some(ns) = &call.ns else { continue };
+        let Some(rel) = imports.iter().rev().find(|(a, _)| a == ns).map(|(_, p)| p.clone()) else {
+            continue; // unknown namespace is already reported by `problems`
+        };
+        let Some(Some((_, lib))) = libs.get(&rel) else { continue };
+        let Some((h0, h1)) = find_decl_header(lib, &call.name) else {
+            if suppressed(call.name_range.start) {
+                continue;
+            }
+            let items = lib_completion_items(lib);
+            let candidates: Vec<&str> = items
+                .iter()
+                .filter(|i| matches!(i.kind, Some(CompletionKind::Method) | Some(CompletionKind::Function)))
+                .map(|i| i.label.as_str())
+                .collect();
+            let suggestion = nearest(&call.name, &candidates).map(str::to_string);
+            let mut message = format!("导入的模板 `{rel}` 中没有宏或函数 `{}`", call.name);
+            if let Some(s) = &suggestion {
+                message.push_str(&format!("，是否想调用 `<@{ns}.{s}>`？"));
+            }
+            out.push(Problem {
+                range: call.name_range.clone(),
+                severity: Severity::Warning,
+                message,
+                code: "unknown-macro-member",
+                fix: suggestion.map(|s| Fix::Replace { range: call.name_range.clone(), text: s }),
+            });
+            continue;
+        };
+        let Some(arg) = &call.arg else { continue };
+        let (required, optional) = macro_params_decl(&lib[h0..h1], &call.name);
+        if required.is_empty() && optional.is_empty() {
+            continue;
+        }
+        let mut found = Vec::new();
+        check_call_parameters(call, text, &required, &optional, arg, &mut found);
+        for p in found {
+            if !suppressed(p.range.start) {
+                out.push(p);
+            }
+        }
+    }
     out
 }
 
@@ -767,20 +985,58 @@ pub(crate) fn slot_at(text: &str, start: usize) -> Slot {
         }
     }
 
+    let last_gt = before.rfind('>');
     // Both `<#name` and `</#name` open a directive completion; pick the
     // nearest of the two so `</#` is not mistaken for a plain `<#`.
-    let open = before.rfind("<#").map(|at| (at, 2usize));
-    let close = before.rfind("</#").map(|at| (at, 3usize));
-    if let Some((at, marker_len)) = open.into_iter().chain(close).max_by_key(|(at, _)| *at) {
-        let last_close = before.rfind('>');
-        if last_close.is_none_or(|c| c < at) {
+    let dir = before
+        .rfind("<#")
+        .map(|at| (at, 2usize, false))
+        .into_iter()
+        .chain(before.rfind("</#").map(|at| (at, 3usize, true)))
+        .max_by_key(|(at, _, _)| *at)
+        .filter(|(at, _, _)| last_gt.is_none_or(|gt| gt < *at));
+    // Macro call tags `<@name ...>` / `</@name>` are expression contexts too.
+    let mac = before
+        .rfind("<@")
+        .map(|at| (at, 2usize))
+        .into_iter()
+        .chain(before.rfind("</@").map(|at| (at, 3usize)))
+        .max_by_key(|(at, _)| *at)
+        .filter(|(at, _)| last_gt.is_none_or(|gt| gt < *at));
+
+    if let Some((at, marker_len, closing)) = dir {
+        if mac.is_none_or(|(m, _)| at > m) {
             let tail = &text[at + marker_len..start];
-            // Whitespace after the directive name is still a directive slot
-            // (e.g. `<#if ` waiting for its condition).
-            if tail.bytes().all(|b| is_ident(b) || b.is_ascii_whitespace()) {
+            if closing {
+                if tail.bytes().all(|b| is_ident(b) || b.is_ascii_whitespace()) {
+                    return Slot::Directive;
+                }
+                return Slot::None;
+            }
+            let kw_len = tail.bytes().take_while(|b| is_ident(*b)).count();
+            // Typing the directive keyword itself, or `<#if ` with only the
+            // keyword so far (still a directive/ghost slot).
+            if kw_len == tail.len()
+                || (kw_len > 0 && tail.as_bytes()[kw_len..].iter().all(|b| b.is_ascii_whitespace()))
+            {
                 return Slot::Directive;
             }
+            // After the directive keyword comes its expression arguments:
+            // `<#if us`, `<#assign x = us`, `<#list it`, `<#if user.`.
+            return Slot::Plain;
         }
+    }
+    if let Some((at, marker_len)) = mac {
+        if marker_len == 3 {
+            return Slot::None;
+        }
+        let tail = &text[at + marker_len..start];
+        if tail.contains('.') {
+            // `ns.member`: cross-file completion handles the candidates.
+            return Slot::None;
+        }
+        // Bare `<@macro` names and attribute expressions (`<@box title=us`).
+        return Slot::Plain;
     }
 
     // Inside an interpolation (`${...}` / `#{...}`) the plain keyword and
@@ -792,6 +1048,65 @@ pub(crate) fn slot_at(text: &str, start: usize) -> Slot {
         }
     }
     Slot::None
+}
+
+/// `<#if ` with only the keyword and whitespace typed: the popup should offer
+/// expression candidates even though `slot_at` reports a directive slot.
+fn plain_expression_after_directive(text: &str, start: usize) -> bool {
+    let head = &text[..start];
+    let Some(at) = head.rfind("<#") else { return false };
+    if head.rfind('>').is_some_and(|gt| gt > at) {
+        return false;
+    }
+    let tail = &head[at + 2..];
+    let kw_len = tail.bytes().take_while(|b| is_ident(*b)).count();
+    kw_len > 0 && tail.as_bytes()[kw_len..].iter().any(|b| b.is_ascii_whitespace())
+}
+
+/// `<@name` right after the opening marker: only macros make sense there.
+fn macro_call_name_prefix(text: &str, start: usize) -> bool {
+    let head = &text[..start];
+    let Some(at) = head.rfind("<@") else { return false };
+    if head.rfind('>').is_some_and(|gt| gt > at) {
+        return false;
+    }
+    head[at + 2..].bytes().all(is_ident)
+}
+
+fn push_expression_completions(
+    text: &str,
+    offset_at: usize,
+    start: usize,
+    prefix: &str,
+    replace: EditorRange,
+    items: &mut Vec<CompletionItem>,
+) {
+    let macro_call = macro_call_name_prefix(text, start);
+    if !macro_call {
+        for word in KEYWORDS {
+            if !word.starts_with(prefix) {
+                continue;
+            }
+            let mut item = CompletionItem::new(*word, CompletionKind::Keyword);
+            item.replace = Some(replace);
+            items.push(item);
+        }
+    }
+    for (name, kind, detail) in declared_completions(text, offset_at) {
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        if macro_call && kind != CompletionKind::Method {
+            continue;
+        }
+        if items.iter().any(|i| i.label == name) {
+            continue;
+        }
+        let mut item = CompletionItem::new(&name, kind);
+        item.detail = detail;
+        item.replace = Some(replace);
+        items.push(item);
+    }
 }
 
 /// Turn a snippet body into plain ghost text for inline proposals.
@@ -844,7 +1159,9 @@ pub(crate) fn completion_items(text: &str, offset_at: usize, with_snippets: bool
     let mut items = Vec::new();
     match slot {
         Slot::Directive => {
-            if closing {
+            if !closing && plain_expression_after_directive(text, start) {
+                push_expression_completions(text, offset_at, start, prefix, replace, &mut items);
+            } else if closing {
                 // After `</#` only block-closing directives make sense.
                 for name in BLOCK_TAGS {
                     if !name.starts_with(prefix) {
@@ -912,22 +1229,7 @@ pub(crate) fn completion_items(text: &str, offset_at: usize, with_snippets: bool
             }
         }
         Slot::Plain => {
-            for word in KEYWORDS {
-                if !word.starts_with(prefix) {
-                    continue;
-                }
-                let mut item = CompletionItem::new(*word, CompletionKind::Keyword);
-                item.replace = Some(replace);
-                items.push(item);
-            }
-            for name in declared_names(text) {
-                if !name.starts_with(prefix) {
-                    continue;
-                }
-                let mut item = CompletionItem::new(&name, CompletionKind::Variable);
-                item.replace = Some(replace);
-                items.push(item);
-            }
+            push_expression_completions(text, offset_at, start, prefix, replace, &mut items);
         }
         Slot::None => {}
     }

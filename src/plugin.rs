@@ -6,28 +6,85 @@ use crate::cache::*;
 
 impl Plugin for FreeMarker {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
-        // API 1.25/1.26: refresh theme-aware font inline labels on open/save.
-        let _ = openidea_plugin::host::subscribe(EventKind::FileOpened);
-        let _ = openidea_plugin::host::subscribe(EventKind::FileSaved);
+        // Refresh theme-aware font inline labels on open/save, external file
+        // changes, live edits and appearance/settings changes. Subscribing
+        // needs the `events` capability (declared in plugin.toml).
+        for kind in [EventKind::FileOpened, EventKind::FileSaved, EventKind::SettingsChanged] {
+            let _ = openidea_plugin::host::subscribe(kind);
+        }
+        // Template path filters keep unrelated project files from waking the
+        // plugin; live document edits arrive as `document-changed` and see the
+        // unsaved buffer through `Project::read_file`.
+        let globs: Vec<String> = TEMPLATE_EXTENSIONS.iter().map(|ext| format!("**/*.{ext}")).collect();
+        let globs: Vec<&str> = globs.iter().map(String::as_str).collect();
+        let _ = openidea_plugin::host::subscribe_paths("document-changed", &globs);
+        if openidea_plugin::host::subscribe_paths("files-changed", &globs).is_err() {
+            // Hosts without path subscriptions still get the unfiltered event.
+            let _ = openidea_plugin::host::subscribe(EventKind::FilesChanged);
+        }
         Ok(())
     }
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
         for event in events {
-            let path = match event {
-                Event::FileOpened(p) | Event::FileSaved(p) => p.as_str(),
-                _ => continue,
-            };
-            if !path.ends_with(".ftl") && !path.ends_with(".ftlh") && !path.ends_with(".ftl.html") {
-                continue;
+            match event {
+                // Payload-less event kinds arrive as `Other` with their name.
+                Event::Other { kind, .. } if kind == "settings-changed" => self.refresh_open_labels(),
+                Event::FileOpened(p) | Event::FileSaved(p) => {
+                    if is_freemarker_path(p) {
+                        self.update_end_labels(p);
+                    }
+                }
+                Event::FilesChanged(changed) => {
+                    let mut refreshed = 0;
+                    for path in changed.created.iter().chain(changed.modified.iter()) {
+                        if refreshed >= 8 {
+                            break;
+                        }
+                        if is_freemarker_path(path) {
+                            refreshed += 1;
+                            self.update_end_labels(path);
+                        }
+                    }
+                }
+                Event::DocumentChanged(change) => {
+                    if let Some(path) = changed_document_path(change) {
+                        if is_freemarker_path(&path) {
+                            // Live typing: at most a few open templates change
+                            // at once, so refreshing one path is enough.
+                            self.update_end_labels(&path);
+                        }
+                    }
+                }
+                _ => {}
             }
-            self.update_end_labels(path);
         }
     }
 
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-        Err(Error::NotFound(format!("unknown command {id}")))
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        run_action_command(id, ctx, arg)
     }
+}
+
+/// Absolute path of the document a `DocumentChanged` event belongs to. Newer
+/// hosts include the project root; older ones omit it, so fall back to the
+/// open editor whose path ends with the project-relative path.
+fn changed_document_path(change: &openidea_plugin::DocumentChanged) -> Option<String> {
+    let rel = change.path.replace('\\', "/");
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.contains(':') {
+        return None;
+    }
+    if let Some(root) = &change.project {
+        let root = root.trim_end_matches(['/', '\\']);
+        return Some(format!("{root}/{rel}"));
+    }
+    let suffix = format!("/{rel}");
+    openidea_plugin::host::open_editors()
+        .ok()?
+        .into_iter()
+        .map(|e| e.path)
+        .find(|p| p.replace('\\', "/").ends_with(&suffix))
 }
 
 impl FreeMarker {
@@ -88,6 +145,15 @@ impl FreeMarker {
             }
         }
         let _ = openidea_plugin::host::set_font_labels(path, "freemarker.end-tags", &labels);
+    }
+
+    /// Recompute labels for every open template, e.g. after the theme changed
+    /// so the slate colours match the new light/dark appearance.
+    fn refresh_open_labels(&self) {
+        let Ok(editors) = openidea_plugin::host::open_editors() else { return };
+        for editor in editors.iter().filter(|e| is_freemarker_path(&e.path)).take(8) {
+            self.update_end_labels(&editor.path);
+        }
     }
 }
 
