@@ -1,11 +1,13 @@
 id = "sengitwang.freemarker"
 name = "FreeMarker"
-version = "0.11.0"
-description = "Editor support for the FreeMarker template language: .ftl/.ftlh/.ftl.html file detection, syntax highlighting and semantic tokens for directives, interpolations, comments and strings, structure view with signature details and folding of directive blocks, scope-aware completion of loop variables, macro/function parameters, local declarations, built-in directives, built-ins, imported-namespace members and template paths inside expressions, directive arguments and macro-call attributes, multi-variant inline ghost text, hover and rendered documentation, code lenses and line markers, Go to Declaration for macros, variables and scoped bindings — including across files through <#import>/<#include>, with clickable template paths — scope-aware rename of loop variables, macro/function parameters (including named call arguments), declarations, import aliases and namespace members, scope-aware same-document occurrence highlighting, Go to Implementation and Go to Type Definition (namespace aliases and imported templates), theme-aware closing-tag inline labels, hover actions that open <#import>/<#include> templates, gutter actions on macro/function calls that jump to their declarations, CSS color previews in `<style>` blocks and `style` attributes including all named colors and CSS Color 4 `lab()`/`lch()`/`oklab()`/`oklch()`/`color()`, and Prettier-style formatting (prettier-plugin-freemarker compatible: configurable line width, indentation and macro spacing; whole file or selection).\n\n中文：FreeMarker 模板语言编辑器支持：识别 .ftl/.ftlh/.ftl.html 文件，为指令、插值、注释和字符串提供语法高亮与语义标记，带签名详情和指令块折叠的结构视图，在表达式、指令参数和宏调用属性中作用域感知地补全循环变量、宏/函数参数、局部声明、内置指令、内置函数、导入命名空间成员和模板路径，多候选内联补全提示（ghost text），悬停与渲染文档，代码透镜和行标记，宏、变量及作用域绑定的跳转到声明（可通过 <#import>/<#include> 跨文件，模板路径可点击），作用域感知的重命名（循环变量、宏/函数参数（含命名调用参数）、声明、导入别名和命名空间成员），作用域感知的同文档出现高亮，转到实现与转到类型定义（命名空间别名和导入模板），主题感知的闭合标签内联标签，可打开 <#import>/<#include> 模板的悬停操作，在宏/函数调用处跳转到其声明的行槽操作，在 `<style>` 块和 `style` 属性中预览 CSS 颜色（含全部命名颜色及 CSS Color 4 的 `lab()`/`lch()`/`oklab()`/`oklch()`/`color()`），以及 Prettier 风格格式化（兼容 prettier-plugin-freemarker：可配置行宽、缩进和宏间距；支持整文件或选区）。"
+version = "0.12.0"
+description = "Editor support for the FreeMarker template language (.ftl/.ftlh/.ftlx and .ftl.* files): syntax highlighting, semantic tokens, scope-aware completion, hover and rendered documentation, Go to Declaration / Implementation / Type Definition, scope-aware rename and document highlights, signature help, inlay hints, code lenses, line markers, gutter and hover actions, diagnostics, quick fixes, Prettier-style formatting and CSS color previews. 0.12.0 adds expression/call/directive/function-argument/type/XSS/spelling/version-compatibility/documentation diagnostics, auto-import and create-template quick fixes, cross-project macro/function rename, selection wrapping/extract/inline refactors, doc-comment generation, named-argument completion, macro-call snippets, interpolation/raw-string and lambda-parameter support, special variables, <#ftl> output-format auto-escaping context, template rename/move path rewriting, CSS custom property resolution, rainbow block decorations, project-wide search, dependency/macro explorer with cycle and unused-template reports, pre-commit template checks, lightweight type inference, .prettierrc/.editorconfig support, bilingual Chinese/English UI and offline reference manual, expanded snippets, and read-only MCP tools.\n\n中文：FreeMarker 模板语言编辑器支持（识别 .ftl/.ftlh/.ftlx 与 .ftl.* 文件）：语法高亮、语义标记、作用域感知补全、悬停与渲染文档、跳转到声明/实现/类型定义、作用域感知重命名与文档高亮、签名帮助、内联提示、代码透镜、行标记、行槽与悬停操作、诊断、快速修复、Prettier 风格格式化以及 CSS 颜色预览。0.12.0 新增表达式/调用/指令参数/函数实参/类型/XSS/拼写/版本兼容/文档注释诊断，自动导入与创建模板快速修复，跨项目宏/函数重命名，选区包裹/提取/内联重构，文档注释生成，命名实参补全，宏调用片段，字符串插值与原始字符串及 lambda 参数支持，特殊变量，<#ftl> 输出格式与自动转义上下文，模板重命名/移动路径重写，CSS 自定义属性解析，彩虹块装饰，项目级搜索，依赖与宏浏览器（循环依赖/未使用模板），提交前模板检查，轻量类型推断，.prettierrc/.editorconfig 兼容，中英文双语界面与离线参考手册，扩展代码片段，以及只读 MCP 工具。"
 authors = ["sengitwang"]
 license = "MIT"
 homepage = "https://github.com/sengitwang/openidea-freemarker"
-change-notes = """0.11.0: editor actions and commands — new `hover-actions` provider offers an "Open template" button on `<#import>`/`<#include>`/`<#namespace>` lines that opens the referenced template, and the new `gutter-actions` language feature shows a navigate icon on `<@macro ...>` / `<@ns.macro ...>` call lines that jumps straight to the macro declaration in the current or imported template; both are backed by the new `open-template` and `go-to-declaration` commands; `plugin.toml` description and change notes are bilingual (English/Chinese).
+change-notes = """0.12.0: 41 enhancements — auto-import quick fix; directive-context and function named-argument diagnostics; scoped spelling suggestions; expression function-call navigation and macro/function call-site actions; extract-macro-to-file; named-argument completion and call snippets; alias-aware cross-project rename; prettier-ignore; semantic token, structure and inlay refinements; CSS Color 4 wide-gamut color(); grouped settings pages; search and document indexer; dependency/macro explorer with cycles and unused templates; pre-commit template checks; lightweight type inference; FreeMarker version/deprecation checks; circular-dependency diagnostics; opt-in XSS checks; built-in argument/format validation; create-missing-template quick fix; selection wrap/extract/inline refactors; .prettierrc/.editorconfig support; switchable Chinese/English UI and docs; doc-comment toolchain; performance/release tooling; expression parser diagnostics; string interpolation and raw strings; lambda parameter scopes; special variables and <#ftl> output-format context; template rename/move path rewriting; per-directive argument validation; CSS custom properties; syntax-decorations rainbow pairing; offline bilingual reference manual; menus, keymaps and dedicated settings pages; expanded snippets; read-only MCP tools.
+0.12.0（中文）：41 项增强——自动导入快速修复；指令上下文与函数命名实参诊断；作用域内拼写建议；表达式函数调用导航与宏/函数调用处操作；提取宏到文件；命名实参补全与调用片段；别名感知的跨项目重命名；prettier-ignore；语义标记、结构与内联提示增强；CSS Color 4 广色域 color()；分组设置页；全局搜索与文档索引器；依赖/宏浏览器（循环依赖与未使用模板）；提交前模板检查；轻量类型推断；FreeMarker 版本与弃用检查；循环依赖诊断；可选 XSS 检查；内置函数参数/格式校验；缺失模板快速修复；选区包裹/提取/内联重构；.prettierrc/.editorconfig 支持；可切换中英文界面与文档；文档注释工具链；性能与发布工具；表达式解析诊断；字符串插值与原始字符串；lambda 参数作用域；特殊变量与 <#ftl> 输出格式上下文；模板重命名/移动路径重写；逐指令参数校验；CSS 自定义属性；syntax-decorations 彩虹配对；离线双语参考手册；菜单、快捷键与专用设置页；扩展代码片段；只读 MCP 工具。
+0.11.0: editor actions and commands — new `hover-actions` provider offers an "Open template" button on `<#import>`/`<#include>`/`<#namespace>` lines that opens the referenced template, and the new `gutter-actions` language feature shows a navigate icon on `<@macro ...>` / `<@ns.macro ...>` call lines that jumps straight to the macro declaration in the current or imported template; both are backed by the new `open-template` and `go-to-declaration` commands; `plugin.toml` description and change notes are bilingual (English/Chinese).
 0.11.0（中文）：编辑器操作与命令——新增 `hover-actions` 提供器，在 `<#import>`/`<#include>`/`<#namespace>` 所在行提供“打开模板”按钮，可直接打开引用的模板；新增 `gutter-actions` 语言特性，在 `<@macro ...>` / `<@ns.macro ...>` 调用行显示导航图标，可一键跳转到当前模板或导入模板中的宏声明；两者分别由新增的 `open-template` 和 `go-to-declaration` 命令实现；`plugin.toml` 的描述与变更说明提供中英文双语。
 0.10.0: scope-aware document highlights — highlighting an identifier (Ctrl+Shift+F7) now follows the same scope rules as rename: loop variables and macro/function parameters highlight their declaration, unshadowed references and matching named arguments, document declarations skip shadowed occurrences, import aliases and `ns.member` uses stay alias-aware, and comments, strings and plain template text are never highlighted; new `implementation` and `type_definition` language features resolve macros/functions/scoped bindings for Go to Implementation, and Go to Type Definition jumps from an import alias, template path or `ns.member` into the imported template or member declaration; new duplicate loop variable diagnostic (`duplicate-loop-var`) for `<#list ... as item, item>` and `<#items ...>`; CSS colors add CSS Color 4 `lab()`, `lch()`, `oklab()`, `oklch()` (numbers/percentages, hue angle units, slash alpha) and `color(srgb ...)` / `color(srgb-linear ...)`.
 0.10.0（中文）：作用域感知的文档高亮——高亮标识符（Ctrl+Shift+F7）现在遵循与重命名相同的作用域规则：循环变量和宏/函数参数会高亮其声明、未被遮蔽的引用以及对应的命名实参，文档级声明会跳过被局部绑定遮蔽的引用，导入别名与 `ns.member` 使用保持别名感知，注释、字符串和纯模板文本不再被高亮；新增 `implementation` 和 `type_definition` 语言特性：转到实现可解析宏/函数/作用域绑定，转到类型定义可从导入别名、模板路径或 `ns.member` 跳转到导入模板或成员声明；新增重复循环变量诊断（`duplicate-loop-var`），检查 `<#list ... as item, item>` 与 `<#items ...>`；CSS 颜色新增 CSS Color 4 的 `lab()`、`lch()`、`oklab()`、`oklch()`（数字/百分比、色相角度单位、斜杠透明度）以及 `color(srgb ...)` / `color(srgb-linear ...)`。
@@ -33,12 +35,9 @@ engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-language:freemarker"]
 
-[contributes.settings]
-schema = "settings.schema.json"
-
 [capabilities]
 required = ["project.read", "editor.read", "events"]
-optional = []
+optional = ["project.write", "editor.write", "vcs.read"]
 
 [[contributes.commands]]
 id = "open-template"
@@ -50,8 +49,257 @@ id = "go-to-declaration"
 title = "FreeMarker: Go to Macro/Function Declaration"
 category = "FreeMarker"
 
+[[contributes.commands]]
+id = "format"
+title = "FreeMarker: Format Template"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "check"
+title = "FreeMarker: Check Template"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "wrap-selection"
+title = "FreeMarker: Wrap Selection in Directive"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "extract-assign"
+title = "FreeMarker: Extract Selection to Assignment"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "extract-macro"
+title = "FreeMarker: Extract Selection to Macro"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "inline"
+title = "FreeMarker: Inline Variable"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "convert-include-import"
+title = "FreeMarker: Convert Include/Import"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "rename-template"
+title = "FreeMarker: Rename/Move Template"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "create-template"
+title = "FreeMarker: Create Template"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "extract-macro-file"
+title = "FreeMarker: Extract Macro to File"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "generate-doc-comment"
+title = "FreeMarker: Generate Doc Comment"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "open-docs"
+title = "FreeMarker: Open Reference Manual"
+category = "FreeMarker"
+
+[[contributes.commands]]
+id = "insert-example"
+title = "FreeMarker: Insert Example"
+category = "FreeMarker"
+
+[contributes.settings]
+title = "FreeMarker"
+
+[[contributes.settings.pages]]
+id = "formatter"
+title = "Formatting"
+schema = "settings/formatter.json"
+
+[[contributes.settings.pages.actions]]
+title = "Format active template"
+command = "format"
+
+[[contributes.settings.pages]]
+id = "diagnostics"
+title = "Diagnostics & Compatibility"
+schema = "settings/diagnostics.json"
+
+[[contributes.settings.pages.actions]]
+title = "Check active template"
+command = "check"
+
+[[contributes.settings.pages]]
+id = "appearance"
+title = "Appearance & Language"
+schema = "settings/appearance.json"
+
+[[contributes.settings.pages.actions]]
+title = "Open reference manual"
+command = "open-docs"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "format"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "check"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "wrap-selection"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "extract-assign"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "extract-macro"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "inline"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "convert-include-import"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-doc-comment"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "open-docs"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "insert-example"
+when = "editorLang == freemarker"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "create-template"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "rename-template"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-docs"
+
+[[contributes.keymaps]]
+command = "format"
+key = "Ctrl+Alt+L"
+mac = "Meta+Alt+L"
+
+[[contributes.keymaps]]
+command = "check"
+key = "Ctrl+Alt+Shift+C"
+mac = "Meta+Alt+Shift+C"
+
+[[contributes.keymaps]]
+command = "wrap-selection"
+key = "Ctrl+Alt+W"
+mac = "Meta+Alt+W"
+
+[[contributes.keymaps]]
+command = "open-docs"
+key = "Ctrl+Alt+Shift+D"
+mac = "Meta+Alt+Shift+D"
+
+[[contributes.keymaps]]
+command = "generate-doc-comment"
+key = "Ctrl+Alt+J"
+mac = "Meta+Alt+J"
+
+[[contributes.views]]
+id = "freemarker-explorer"
+title = "FreeMarker Templates"
+icon = "icon.svg"
+location = "right"
+
+[[contributes.views]]
+id = "freemarker-reference"
+title = "FreeMarker Reference"
+icon = "icon.svg"
+location = "right"
+
+[[contributes.projectViewPanes]]
+id = "freemarker-templates"
+title = "FreeMarker Templates"
+
+[[contributes.commitChecks]]
+id = "templates"
+title = "FreeMarker Template Checks"
+
+[[contributes.searchCategories]]
+id = "freemarker"
+title = "FreeMarker Templates and Macros"
+
+[[contributes.documentIndexers]]
+extensions = ["ftl", "ftlh", "ftlx"]
+filenames = ["*.ftl.html", "*.ftl.htm", "*.ftl.xml", "*.ftl.txt", "*.ftl.js", "*.ftl.css", "*.ftl.json", "*.ftl.ftl"]
+
+[[contributes.mcpTools]]
+name = "list_project_macros"
+description = "List project macros/functions with kind, file and position. / 列出项目中的宏与函数及其种类、文件和位置。"
+inputSchema = "mcp/list_project_macros.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "get_template_symbols"
+description = "Return symbols (macros, functions, variables, imports, includes, loops) of a template. / 返回模板的符号（宏、函数、变量、导入、包含、循环）。"
+inputSchema = "mcp/get_template_symbols.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "validate_template"
+description = "Validate inline text or a project template and return diagnostics as JSON. / 校验内联文本或项目模板并以 JSON 返回诊断。"
+inputSchema = "mcp/validate_template.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "resolve_import"
+description = "Resolve an <#import>/<#include> path relative to a template. / 解析相对于模板的 <#import>/<#include> 路径。"
+inputSchema = "mcp/resolve_import.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "explain_diagnostic"
+description = "Explain a diagnostic code in Chinese or English. / 用中文或英文解释诊断代码。"
+inputSchema = "mcp/explain_diagnostic.json"
+readOnly = true
+destructive = false
+
+[[contributes.snippets]]
+language = "freemarker"
+path = "snippets.json"
+
 [[contributes.providers]]
-kinds = ["completion", "inline-completion", "hover", "rendered-doc", "definition", "implementation", "type-definition", "hover-actions", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "colors", "document-symbols", "gutter-actions", "injections", "signature-help", "inlay-hints", "document-links", "code-lenses", "line-markers", "semantic-tokens", "rename"]
+kinds = ["completion", "inline-completion", "hover", "rendered-doc", "definition", "implementation", "type-definition", "hover-actions", "document-highlights", "formatting", "diagnostics", "code-actions", "selection-ranges", "colors", "document-symbols", "gutter-actions", "injections", "signature-help", "inlay-hints", "document-links", "code-lenses", "line-markers", "semantic-tokens", "rename", "syntax-decorations"]
 languages = ["freemarker"]
 
 [[contributes.languages]]
@@ -59,5 +307,5 @@ path = "languages/freemarker.toml"
 
 [[contributes.fileIcons]]
 id = "freemarker"
-patterns = ["*.ftl", "*.ftlh", "*.ftl.html"]
+patterns = ["*.ftl", "*.ftlh", "*.ftlx", "*.ftl.html", "*.ftl.htm", "*.ftl.xml", "*.ftl.txt", "*.ftl.js", "*.ftl.css", "*.ftl.json"]
 icon = "icon.svg"

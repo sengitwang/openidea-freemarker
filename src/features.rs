@@ -840,6 +840,51 @@ pub(crate) fn inlay_hints_with(doc_path: Option<&str>, text: &str, range: Editor
         }
     }
 
+    // `?builtin(arg1, arg2)` → hint parameter names before positional
+    // arguments using the built-in signature table (option 12).
+    for er in expression_ranges(text) {
+        let toks = lex_expr_tokens(text, er.range.start, er.range.end);
+        let mut i = 0;
+        while i + 1 < toks.len() {
+            let tok_text = toks[i].text(text);
+            if toks[i].kind == ETokKind::Ident
+                && tok_text.len() > 1
+                && tok_text.starts_with('?')
+                && toks[i + 1].text(text) == "("
+            {
+                let name = &tok_text[1..];
+                if let Some((_, params)) = BUILTIN_SIGNATURES.iter().find(|(n, _)| *n == name) {
+                    if !params.is_empty() && params[0] != "..." {
+                        let open = toks[i + 1].end;
+                        let close = find_close(text, open, b')').unwrap_or(er.range.end);
+                        let inner = &text[open..close.min(text.len())];
+                        for (idx, (s, e)) in split_top_level(inner).into_iter().enumerate() {
+                            if idx >= params.len() {
+                                break;
+                            }
+                            let seg = &inner[s..e];
+                            let trimmed = seg.trim();
+                            if trimmed.is_empty() || seg.contains('=') || seg.contains("->") {
+                                continue;
+                            }
+                            let lead = seg.len() - seg.trim_start().len();
+                            let hint_at = open + s + lead;
+                            if (start..=end).contains(&hint_at) {
+                                out.push(
+                                    InlayHint::new(position(text, hint_at), format!("{}: ", params[idx]))
+                                        .kind(InlayKind::Parameter),
+                                );
+                            }
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
     // `</#list>` deep in nesting → hint naming the matching opening tag.
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(at, _)| at + 1))
@@ -1117,13 +1162,15 @@ impl LanguageFeatures for FreeMarker {
                 return Err(Error::Invalid("FreeMarker 文档超过 2 MiB：请选中一段后格式化".into()));
             }
         }
-        Ok(format_edits_with(
+        let cfg = Config::load_for(&doc.path);
+        Ok(format_edits_full(
             &doc.text,
             range,
             &options,
-            effective_print_width(),
-            effective_indent_size(),
-            blank_lines_after_macro(),
+            if cfg.source == "settings" || cfg.print_width != 80 { cfg.print_width } else { effective_print_width() },
+            if cfg.indent_size > 0 { cfg.indent_size } else { effective_indent_size() },
+            if cfg.blank_lines_after_macro > 0 { cfg.blank_lines_after_macro } else { blank_lines_after_macro() },
+            cfg.use_tabs,
         ))
     }
 
@@ -1148,22 +1195,49 @@ impl LanguageFeatures for FreeMarker {
             }
             let count = count_references(text, name);
             let line = line_of_offset(&line_starts, tag.range.start);
+            // Clickable call-site lens: jump to the first call (option 6).
+            let (command, argument) = match find_call_site(text, name) {
+                Some((s, _e)) => {
+                    let pos = position(text, s);
+                    (
+                        COMMAND_GO_TO_DECLARATION.to_string(),
+                        Some(location_argument(&doc.path, pos.line, pos.character)),
+                    )
+                }
+                None => (String::new(), None),
+            };
             out.push(CodeLens {
                 range: EditorRange::new(Position { line, character: 0 }, Position { line, character: 0 }),
                 title: format!("{count} reference{}", if count == 1 { "" } else { "s" }),
-                command: String::new(),
-                argument: None,
+                command,
+                argument,
             });
         }
         out
     }
 
-    /// CSS colour swatches in `<style>` blocks and `style="..."` attributes.
+    /// CSS colour swatches in `<style>` blocks and `style="..."` attributes,
+    /// plus resolved `var(--custom-property)` references (option 36).
     fn colors(&mut self, doc: &Document) -> Vec<ColorInfo> {
         if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
             return Vec::new();
         }
-        css_colors(&doc.text)
+        let mut out = css_colors(&doc.text);
+        if Config::load_for(&doc.path).css_vars {
+            let vars = css_var_color_infos(&doc.text);
+            out.extend(vars);
+            out.sort_by_key(|c| {
+                (
+                    c.range.start.line,
+                    c.range.start.character,
+                    c.range.end.line,
+                    c.range.end.character,
+                )
+            });
+            out.dedup_by(|a, b| a.range == b.range);
+            out.truncate(2500);
+        }
+        out
     }
 
     /// Replacement strings offered when the user picks another colour.
@@ -1833,28 +1907,126 @@ fn css_lch_color(inner: &str, l_max: f32, c_max: f32) -> Option<(f32, f32, f32, 
     Some((r, g, bl, alpha))
 }
 
-/// CSS Color 4 `color(srgb ...)` and `color(srgb-linear ...)`.
+fn css_mat3(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// XYZ D65 -> sRGB (0..1, clipped) using the CSS Color 4 sample matrices.
+fn css_xyz_d65_to_srgb(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let lr = 12831.0 / 3959.0 * x - 329.0 / 214.0 * y - 1974.0 / 3959.0 * z;
+    let lg = -851781.0 / 878810.0 * x + 1648619.0 / 878810.0 * y + 36519.0 / 878810.0 * z;
+    let lb = 705.0 / 12673.0 * x - 2585.0 / 12673.0 * y + 705.0 / 667.0 * z;
+    (css_srgb_gamma(lr), css_srgb_gamma(lg), css_srgb_gamma(lb))
+}
+
+fn css_srgb_to_linear(c: f32) -> f32 {
+    let a = c.abs();
+    if a <= 0.04045 {
+        c / 12.92
+    } else {
+        c.signum() * ((a + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+const CSS_DISPLAY_P3_TO_XYZ_D65: [[f32; 3]; 3] = [
+    [0.4865709486482162, 0.26566769316909306, 0.1982172852343625],
+    [0.2289745640697488, 0.6917385218365064, 0.079286914093745],
+    [0.0, 0.04511338185890264, 1.043944368900976],
+];
+const CSS_A98_TO_XYZ_D65: [[f32; 3]; 3] = [
+    [0.5766690429101305, 0.1855582379065463, 0.1882286462349947],
+    [0.29734497525053605, 0.6273635662554661, 0.07529145849399788],
+    [0.02703136138641234, 0.07068885253582723, 0.9913375368376388],
+];
+const CSS_PROPHOTO_TO_XYZ_D50: [[f32; 3]; 3] = [
+    [0.7977604896723027, 0.13518583717574031, 0.0313493495815248],
+    [0.2880711282292934, 0.7118432178101014, 0.00008565396060525902],
+    [0.0, 0.0, 0.8251046025104601],
+];
+const CSS_REC2020_TO_XYZ_D65: [[f32; 3]; 3] = [
+    [0.6369580483012914, 0.14461690358620832, 0.1688809751641721],
+    [0.2627002120112671, 0.6779980715188708, 0.05930171646986196],
+    [0.0, 0.028072693049087428, 1.060985057710791],
+];
+
+fn css_prophoto_decode(v: f32) -> f32 {
+    let a = v.abs();
+    if a <= 16.0 / 512.0 {
+        v / 16.0
+    } else {
+        v.signum() * a.powf(1.8)
+    }
+}
+
+fn css_rec2020_decode(v: f32) -> f32 {
+    const ALPHA: f32 = 1.09929682680944;
+    const BETA: f32 = 0.018053968510807;
+    let a = v.abs();
+    if a < 4.5 * BETA {
+        v / 4.5
+    } else {
+        v.signum() * ((a + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45)
+    }
+}
+
+/// CSS Color 4 `color(...)`: predefined RGB spaces (srgb, srgb-linear,
+/// display-p3, a98-rgb, prophoto-rgb, rec2020) and CIE XYZ (xyz, xyz-d65,
+/// xyz-d50), with fractional values, percentages and `/ alpha`.
 fn css_parse_color_fn(inner: &str) -> Option<(f32, f32, f32, f32)> {
     let parts = css_split_args(inner);
     if parts.len() < 4 || parts.len() > 5 {
         return None;
     }
-    let linear = match parts[0].to_ascii_lowercase().as_str() {
-        "srgb" => false,
-        "srgb-linear" => true,
-        _ => return None,
-    };
+    let space = parts[0].to_ascii_lowercase();
     let mut channels = [0.0f32; 3];
     for (i, part) in parts[1..4].iter().enumerate() {
-        channels[i] = css_parse_number_or_percent(part, 1.0)?.clamp(0.0, 1.0);
+        channels[i] = css_parse_number_or_percent(part, 1.0)?;
     }
     let alpha = if parts.len() == 5 { css_parse_alpha(parts[4])? } else { 1.0 };
-    let (r, g, b) = if linear {
-        (css_srgb_gamma(channels[0]), css_srgb_gamma(channels[1]), css_srgb_gamma(channels[2]))
-    } else {
-        (channels[0], channels[1], channels[2])
+    let rgb = match space.as_str() {
+        "srgb" => (
+            channels[0].clamp(0.0, 1.0),
+            channels[1].clamp(0.0, 1.0),
+            channels[2].clamp(0.0, 1.0),
+        ),
+        "srgb-linear" => (
+            css_srgb_gamma(channels[0]),
+            css_srgb_gamma(channels[1]),
+            css_srgb_gamma(channels[2]),
+        ),
+        "display-p3" => {
+            let lin = [
+                css_srgb_to_linear(channels[0]),
+                css_srgb_to_linear(channels[1]),
+                css_srgb_to_linear(channels[2]),
+            ];
+            let [x, y, z] = css_mat3(CSS_DISPLAY_P3_TO_XYZ_D65, lin);
+            css_xyz_d65_to_srgb(x, y, z)
+        }
+        "a98-rgb" => {
+            let lin = channels.map(|v| v.signum() * v.abs().powf(563.0 / 256.0));
+            let [x, y, z] = css_mat3(CSS_A98_TO_XYZ_D65, lin);
+            css_xyz_d65_to_srgb(x, y, z)
+        }
+        "prophoto-rgb" => {
+            let lin = channels.map(css_prophoto_decode);
+            let [x, y, z] = css_mat3(CSS_PROPHOTO_TO_XYZ_D50, lin);
+            css_xyz_d50_to_srgb(x, y, z)
+        }
+        "rec2020" => {
+            let lin = channels.map(css_rec2020_decode);
+            let [x, y, z] = css_mat3(CSS_REC2020_TO_XYZ_D65, lin);
+            css_xyz_d65_to_srgb(x, y, z)
+        }
+        "xyz" | "xyz-d65" => css_xyz_d65_to_srgb(channels[0], channels[1], channels[2]),
+        "xyz-d50" => css_xyz_d50_to_srgb(channels[0], channels[1], channels[2]),
+        _ => return None,
     };
-    Some((r, g, b, alpha))
+    Some((rgb.0, rgb.1, rgb.2, alpha))
 }
 
 fn css_hex_color(text: &str, hash: usize, end: usize) -> Option<(f32, f32, f32, f32, usize)> {

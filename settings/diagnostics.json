@@ -1,0 +1,113 @@
+{
+  "properties": {
+    "targetVersion": {
+      "type": "string",
+      "title": "Target FreeMarker version / 目标 FreeMarker 版本",
+      "group": "Compatibility / 版本兼容",
+      "description": "FreeMarker version used for deprecation, removed syntax and built-in availability checks. | 用于弃用/移除语法和内置函数可用性检查的 FreeMarker 目标版本。",
+      "enum": [
+        "2.3.20",
+        "2.3.24",
+        "2.3.28",
+        "2.3.31",
+        "2.3.32"
+      ],
+      "default": "2.3.32",
+      "presentation": "select",
+      "enumOptions": [
+        {
+          "value": "2.3.20",
+          "label": "2.3.20",
+          "description": "Legacy syntax such as #{} and <#setting> is still current."
+        },
+        {
+          "value": "2.3.24",
+          "label": "2.3.24",
+          "description": "Auto-escaping and output formats become available."
+        },
+        {
+          "value": "2.3.28",
+          "label": "2.3.28",
+          "description": "Lambdas, ?map/?filter and loop variables."
+        },
+        {
+          "value": "2.3.31",
+          "label": "2.3.31",
+          "description": "Deprecations for #{} and ?html/?default are reported."
+        },
+        {
+          "value": "2.3.32",
+          "label": "2.3.32",
+          "description": "Latest supported version; modern built-ins such as ?then and ?chunk."
+        }
+      ],
+      "when": {
+        "key": "versionChecks",
+        "equals": true
+      }
+    },
+    "versionChecks": {
+      "type": "boolean",
+      "title": "Version & deprecation checks / 版本与弃用检查",
+      "group": "Compatibility / 版本兼容",
+      "description": "Flag syntax and built-ins that are deprecated or unavailable for targetVersion (#{}, <#setting>, ?html, ?default, ...). | 按 targetVersion 标记已弃用或尚不可用的语法与内置函数（#{}、<#setting>、?html、?default 等）。",
+      "default": false
+    },
+    "expressionChecks": {
+      "type": "boolean",
+      "title": "Expression syntax checks / 表达式语法检查",
+      "group": "Checks / 检查",
+      "description": "Parse expression ranges and report unbalanced brackets, missing operands, invalid operators/escapes, broken ? chains and malformed ranges. | 解析表达式并报告括号不配对、缺少操作数、非法运算符/转义、损坏的 ? 链和错误的范围字面量。",
+      "default": false
+    },
+    "directiveArgChecks": {
+      "type": "boolean",
+      "title": "Directive argument checks / 指令参数检查",
+      "group": "Checks / 检查",
+      "description": "Validate directive arguments such as <#list ... as>, <#switch>, <#assign>, <#escape>, <#macro> parameters and <#ftl> attributes. | 校验 <#list ... as>、<#switch>、<#assign>、<#escape>、<#macro> 参数和 <#ftl> 属性等指令参数。",
+      "default": false
+    },
+    "functionArgChecks": {
+      "type": "boolean",
+      "title": "Function call argument checks / 函数调用参数检查",
+      "group": "Checks / 检查",
+      "description": "Check named arguments of local and imported <#function> calls for duplicates, unknown names and missing required parameters. | 检查本地及导入 <#function> 调用的命名实参：重复、未知参数和缺少必需参数。",
+      "default": false
+    },
+    "typeWarnings": {
+      "type": "boolean",
+      "title": "Type inference warnings / 类型推断警告",
+      "group": "Checks / 检查",
+      "description": "Conservatively warn when a literal/assigned value's inferred type does not accept a chained built-in. | 当字面量或赋值推断出的类型不适用于链式内置函数时给出保守警告。",
+      "default": false
+    },
+    "xssChecks": {
+      "type": "boolean",
+      "title": "Output escaping / XSS checks / 输出转义与 XSS 检查",
+      "group": "Security / 安全",
+      "description": "Warn about unescaped HTML interpolation, risky on* attributes and ?no_esc outside auto-escaping templates (.ftlh / output_format). | 在非自动转义模板中警告未转义 HTML 插值、危险的 on* 属性和 ?no_esc。",
+      "default": false
+    },
+    "spellCheck": {
+      "type": "boolean",
+      "title": "Unknown identifier suggestions / 未知标识符拼写建议",
+      "group": "Checks / 检查",
+      "description": "Report expression identifiers that closely misspell a visible loop variable, parameter or declaration. | 报告与可见循环变量、参数或声明拼写接近的表达式标识符。",
+      "default": false
+    },
+    "commitWarnOnly": {
+      "type": "boolean",
+      "title": "Pre-commit checks warn only / 提交前检查仅警告",
+      "group": "Checks / 检查",
+      "description": "Report before-commit template findings as advisory warnings instead of blocking the commit. | 将提交前模板检查结果作为提示性警告上报，而不是阻止提交。",
+      "default": true
+    },
+    "ignoreAware": {
+      "type": "boolean",
+      "title": "Honor freemarker-ignore / 遵循忽略注释",
+      "group": "Checks / 检查",
+      "description": "Suppress diagnostics on lines marked with <#-- freemarker-ignore -->. | 忽略带有 <#-- freemarker-ignore --> 标记的行上的诊断。",
+      "default": true
+    }
+  }
+}

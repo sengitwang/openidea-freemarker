@@ -1,0 +1,52 @@
+{
+  "properties": {
+    "language": {
+      "type": "string",
+      "title": "Language / 界面语言",
+      "group": "Language & docs / 语言与文档",
+      "description": "Language for new diagnostics, hover/completion details, command titles and offline docs. Auto follows the IDE locale. | 新诊断、悬停/补全详情、命令标题和离线文档使用的语言；auto 跟随 IDE 区域设置。",
+      "enum": [
+        "auto",
+        "zh",
+        "en"
+      ],
+      "default": "auto",
+      "presentation": "select",
+      "enumOptions": [
+        {
+          "value": "auto",
+          "label": "Auto / 跟随 IDE",
+          "description": "Use the IDE locale; defaults to Chinese on legacy hosts."
+        },
+        {
+          "value": "zh",
+          "label": "中文",
+          "description": "中文诊断、文档与交互文本。"
+        },
+        {
+          "value": "en",
+          "label": "English",
+          "description": "English diagnostics, docs and UI strings."
+        }
+      ]
+    },
+    "rainbowBrackets": {
+      "type": "boolean",
+      "title": "Rainbow brackets & block pairing / 彩虹括号与块配对",
+      "group": "Editor / 编辑器",
+      "description": "Emphasise nested directive and HTML blocks with rainbow syntax decorations. | 使用彩虹语法装饰强调嵌套的指令与 HTML 块。",
+      "default": true,
+      "example": {
+        "text": "<#if a><#list rows as row><#if row.ok>...</#if></#list></#if>",
+        "style": "freemarker"
+      }
+    },
+    "cssVariables": {
+      "type": "boolean",
+      "title": "CSS custom properties / CSS 自定义属性",
+      "group": "Editor / 编辑器",
+      "description": "Resolve var(--x) for color swatches/hover/completion and optionally hint undefined custom properties. | 解析 var(--x) 以提供颜色色块/悬停/补全，并提示未定义的自定义属性。",
+      "default": true
+    }
+  }
+}

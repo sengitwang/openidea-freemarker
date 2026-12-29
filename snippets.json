@@ -1,0 +1,236 @@
+{
+  "if": {
+    "prefix": [
+      "if"
+    ],
+    "body": [
+      "<#if ${1:condition}>\n    $0\n</#if>"
+    ],
+    "description": "FreeMarker if snippet / FreeMarker if 代码片段"
+  },
+  "else": {
+    "prefix": [
+      "else"
+    ],
+    "body": [
+      "<#if ${1:condition}>\n    $0\n<#else>\n    \n</#if>"
+    ],
+    "description": "FreeMarker else snippet / FreeMarker else 代码片段"
+  },
+  "list": {
+    "prefix": [
+      "list"
+    ],
+    "body": [
+      "<#list ${1:items} as ${2:item}>\n    $0\n</#list>"
+    ],
+    "description": "FreeMarker list snippet / FreeMarker list 代码片段"
+  },
+  "macro": {
+    "prefix": [
+      "macro"
+    ],
+    "body": [
+      "<#macro ${1:name}${2:(args)}>\n    $0\n</#macro>"
+    ],
+    "description": "FreeMarker macro snippet / FreeMarker macro 代码片段"
+  },
+  "function": {
+    "prefix": [
+      "function"
+    ],
+    "body": [
+      "<#function ${1:name}${2:(args)}>\n    $0\n<#return ${3:value}>\n</#function>"
+    ],
+    "description": "FreeMarker function snippet / FreeMarker function 代码片段"
+  },
+  "assign": {
+    "prefix": [
+      "assign"
+    ],
+    "body": [
+      "<#assign ${1:name} = ${2:value}>"
+    ],
+    "description": "FreeMarker assign snippet / FreeMarker assign 代码片段"
+  },
+  "include": {
+    "prefix": [
+      "include"
+    ],
+    "body": [
+      "<#include \"${1:template.ftl}\">"
+    ],
+    "description": "FreeMarker include snippet / FreeMarker include 代码片段"
+  },
+  "import": {
+    "prefix": [
+      "import"
+    ],
+    "body": [
+      "<#import \"${1:lib.ftl}\" as ${2:ns}>"
+    ],
+    "description": "FreeMarker import snippet / FreeMarker import 代码片段"
+  },
+  "comment": {
+    "prefix": [
+      "comment"
+    ],
+    "body": [
+      "<#-- $0 -->"
+    ],
+    "description": "FreeMarker comment snippet / FreeMarker comment 代码片段"
+  },
+  "interp": {
+    "prefix": [
+      "interp"
+    ],
+    "body": [
+      "${${1:expression}}"
+    ],
+    "description": "FreeMarker interp snippet / FreeMarker interp 代码片段"
+  },
+  "compress": {
+    "prefix": [
+      "compress"
+    ],
+    "body": [
+      "<#compress>\n    $0\n</#compress>"
+    ],
+    "description": "FreeMarker compress snippet / FreeMarker compress 代码片段"
+  },
+  "attempt": {
+    "prefix": [
+      "attempt"
+    ],
+    "body": [
+      "<#attempt>\n    $0\n<#recover>\n    \n</#attempt>"
+    ],
+    "description": "FreeMarker attempt snippet / FreeMarker attempt 代码片段"
+  },
+  "escape": {
+    "prefix": [
+      "escape"
+    ],
+    "body": [
+      "<#escape x as x?html>\n    $0\n</#escape>"
+    ],
+    "description": "FreeMarker escape snippet / FreeMarker escape 代码片段"
+  },
+  "items": {
+    "prefix": [
+      "items"
+    ],
+    "body": [
+      "<#items as ${1:item}>\n    $0\n</#items>"
+    ],
+    "description": "FreeMarker items snippet / FreeMarker items 代码片段"
+  },
+  "sep": {
+    "prefix": [
+      "sep"
+    ],
+    "body": [
+      "<#sep>${1:separator}</#sep>"
+    ],
+    "description": "FreeMarker sep snippet / FreeMarker sep 代码片段"
+  },
+  "nested": {
+    "prefix": [
+      "nested"
+    ],
+    "body": [
+      "<#nested>"
+    ],
+    "description": "FreeMarker nested snippet / FreeMarker nested 代码片段"
+  },
+  "global": {
+    "prefix": [
+      "global"
+    ],
+    "body": [
+      "<#global ${1:name} = ${2:value}>"
+    ],
+    "description": "FreeMarker global snippet / FreeMarker global 代码片段"
+  },
+  "local": {
+    "prefix": [
+      "local"
+    ],
+    "body": [
+      "<#local ${1:name} = ${2:value}>"
+    ],
+    "description": "FreeMarker local snippet / FreeMarker local 代码片段"
+  },
+  "ftl": {
+    "prefix": [
+      "ftl"
+    ],
+    "body": [
+      "<#ftl output_format=\"${1:HTML}\" auto_esc=${2:true}>$0"
+    ],
+    "description": "FreeMarker ftl snippet / FreeMarker ftl 代码片段"
+  },
+  "doc-macro": {
+    "prefix": [
+      "doc-macro"
+    ],
+    "body": [
+      "<#--\n  ${1:Describe the macro.}\n${2:  @param name parameter description}\n-->\n<#macro ${3:name} ${4:param}>\n    $0\n</#macro>"
+    ],
+    "description": "FreeMarker doc-macro snippet / FreeMarker doc-macro 代码片段"
+  },
+  "list-sep": {
+    "prefix": [
+      "list-sep"
+    ],
+    "body": [
+      "<#list ${1:items} as ${2:item}>\n    ${3:${2}}<#sep>${4:, }</#sep>\n</#list>$0"
+    ],
+    "description": "FreeMarker list-sep snippet / FreeMarker list-sep 代码片段"
+  },
+  "switch": {
+    "prefix": [
+      "switch"
+    ],
+    "body": [
+      "<#switch ${1:value}>\n    <#case ${2:first}>\n        $0\n        <#break>\n    <#default>\n        \n</#switch>"
+    ],
+    "description": "FreeMarker switch snippet / FreeMarker switch 代码片段"
+  },
+  "noautoesc": {
+    "prefix": [
+      "noautoesc"
+    ],
+    "body": [
+      "<#noautoesc>\n    $0\n</#noautoesc>"
+    ],
+    "description": "FreeMarker noautoesc snippet / FreeMarker noautoesc 代码片段"
+  },
+  "noparse": {
+    "prefix": [
+      "noparse"
+    ],
+    "body": [
+      "<#noparse>\n    $0\n</#noparse>"
+    ],
+    "description": "FreeMarker noparse snippet / FreeMarker noparse 代码片段"
+  },
+  "visit": {
+    "prefix": [
+      "visit"
+    ],
+    "body": [
+      "<#macro ${1:node}>\n    ${2:${1}.?node_name}<#recurse ${1}.children![] />\n</#macro>"
+    ],
+    "description": "FreeMarker visit snippet / FreeMarker visit 代码片段"
+  },
+  "fallback": {
+    "prefix": [
+      "fallback"
+    ],
+    "body": [
+      "<#visit ${1:node}><#fallback>\n    $0\n</#visit>"
+    ],
+    "description": "FreeMarker fallback snippet / FreeMarker fallback 代码片段"
+  }
+}

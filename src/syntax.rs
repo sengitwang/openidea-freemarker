@@ -450,18 +450,66 @@ pub(crate) fn structure(text: &str) -> (Vec<Symbol>, Vec<Fold>) {
             }
             let name_range = (arg.start + lead)..(arg.start + lead + token_len);
             let parent = open.iter().rev().find_map(|(_, _, s)| *s);
+            let is_callable = matches!(tag.name.as_str(), "macro" | "function");
+            let sym_name = text[name_range.clone()].to_owned();
             symbols.push(Symbol {
-                name: text[name_range.clone()].to_owned(),
+                name: sym_name,
                 detail: None,
                 kind,
                 range: tag.range.clone(),
                 name_range,
                 parent,
             });
-            Some(symbols.len() - 1)
+            let sym_idx = symbols.len() - 1;
+            // Macro/function parameters become child symbols in the structure
+            // view (0.12.0, option 12).
+            if is_callable {
+                for (pname, prange) in param_ranges(text, tag) {
+                    if symbols.len() >= 4000 {
+                        break;
+                    }
+                    symbols.push(Symbol {
+                        name: pname,
+                        detail: Some(match tag.name.as_str() {
+                            "function" => "function parameter".into(),
+                            _ => "macro parameter".into(),
+                        }),
+                        kind: SymbolKind::Variable,
+                        range: prange.clone(),
+                        name_range: prange,
+                        parent: Some(sym_idx),
+                    });
+                }
+            }
+            Some(sym_idx)
         });
         if !tag.closing && !tag.name.starts_with("end") {
             open.push((tag.name.clone(), tag.range.start, symbol));
+        }
+    }
+
+    // Switch branches: each `<#case>` / `<#default>` starts a fold that ends at
+    // the next branch or at `</#switch>` (option 12).
+    let mut switch_stack: Vec<u32> = Vec::new();
+    for tag in tags {
+        let line = line_at(tag.range.start);
+        if tag.name == "switch" {
+            if tag.closing {
+                if let Some(branch_start) = switch_stack.pop() {
+                    if line > branch_start {
+                        folds.push(Fold { start_line: branch_start, end_line: line, kind: FoldKind::Region });
+                    }
+                }
+            } else {
+                switch_stack.push(line);
+            }
+        } else if matches!(tag.name.as_str(), "case" | "default") && !tag.closing {
+            if let Some(branch_start) = switch_stack.last_mut() {
+                if line > *branch_start {
+                    folds.push(Fold { start_line: *branch_start, end_line: line, kind: FoldKind::Region });
+                }
+                *branch_start = line;
+            }
         }
     }
 
@@ -471,6 +519,8 @@ pub(crate) fn structure(text: &str) -> (Vec<Symbol>, Vec<Fold>) {
             folds.push(Fold { start_line, end_line, kind: FoldKind::Comment });
         }
     }
+    folds.sort_by_key(|f| (f.start_line, f.end_line));
+    folds.dedup_by_key(|f| (f.start_line, f.end_line));
 
     (symbols, folds)
 }

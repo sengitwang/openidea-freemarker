@@ -39,6 +39,18 @@ pub(crate) fn code_regions(text: &str) -> Vec<Range<usize>> {
             regions.push(interp.range.clone());
         }
     }
+    // Interpolations nested inside string literals: only the `${...}` /
+    // `#{...}` body is code; the surrounding literal stays plain text.
+    for si in string_interpolations(text) {
+        if !in_comment(si.range.start, comments)
+            && si.body.start < si.body.end
+            && si.body.end <= text.len()
+            && text.is_char_boundary(si.body.start)
+            && text.is_char_boundary(si.body.end)
+        {
+            regions.push(si.body.clone());
+        }
+    }
     // Macro call tags from the cached call scanner. Calls never live inside a
     // directive tag or interpolation, so those (e.g. `<@box/>` inside a
     // string literal of `<#assign>`) are skipped.
@@ -183,6 +195,15 @@ impl RenameProvider for FreeMarker {
         if !code_word_occurrences(&doc.text, name).iter().any(|(s, e)| *s == start && *e == end) {
             return None;
         }
+        // Lambda/arrow-function parameters are scoped to their arrow body.
+        if let Some(p) = lambda_param_decl_at(&doc.text, offset_at).or_else(|| {
+            lambda_param_at(&doc.text, offset_at).filter(|p| p.name == name && p.scope.start <= start)
+        }) {
+            if p.name == name {
+                let range = EditorRange::new(position(&doc.text, start), position(&doc.text, end));
+                return Some(PrepareRename { range, placeholder: Some(p.name) });
+            }
+        }
         if before.ends_with('.') {
             // `ns.member`: the member lives in the imported template.
             let head = &before[..before.len() - 1];
@@ -231,12 +252,15 @@ impl RenameProvider for FreeMarker {
             return Ok(Vec::new());
         }
 
-        // `ns.member` — rename inside the imported template and every
-        // `ns.member` use in the importing document.
+        // `ns.member` — rename inside the declaring template and every
+        // `ns.member` use across importers in the workspace.
         if before.ends_with('.') {
             let head = &before[..before.len() - 1];
             let Some((a0, a1)) = word_at(head, head.len()) else { return Ok(Vec::new()) };
             let alias = &head[a0..a1];
+            if let Some(edits) = cross_project_member_rename(&doc.path, &doc.text, alias, &name, new_name) {
+                return Ok(edits);
+            }
             let Some(path) = alias_to_path(&doc.text, alias) else { return Ok(Vec::new()) };
             let Some((abs, lib)) = read_template(&doc.path, &path) else { return Ok(Vec::new()) };
             let lib_edits = rename_word_edits(&lib, &name, new_name);
@@ -245,6 +269,17 @@ impl RenameProvider for FreeMarker {
             }
             let doc_edits = rename_alias_member_edits(&doc.text, alias, &name, new_name);
             return Ok(vec![(abs, lib_edits), (doc.path.clone(), doc_edits)]);
+        }
+
+        // Lambda/arrow parameter: rename only inside its arrow body, with
+        // shadowing-aware occurrence collection (option 32).
+        if let Some(p) = lambda_param_decl_at(&doc.text, offset_at)
+            .or_else(|| lambda_param_at(&doc.text, offset_at).filter(|p| p.name == name))
+        {
+            if p.name == name {
+                let edits = rename_lambda_param_edits(&doc.text, &p, new_name);
+                return Ok(if edits.is_empty() { Vec::new() } else { vec![(doc.path.clone(), edits)] });
+            }
         }
 
         // A named argument key in a call to a local macro renames that
@@ -284,6 +319,20 @@ impl RenameProvider for FreeMarker {
                 .find(|t| !t.closing && t.range.start == header_start && t.range.end == header_end)
             {
                 if let Some(decl_range) = tag_decl_name_range(&doc.text, tag) {
+                    // Macro/function declarations rename across every template
+                    // importing this file (alias-aware, shadow-safe); other
+                    // declarations stay document-local.
+                    if matches!(tag.name.as_str(), "macro" | "function") {
+                        if let Some(edits) = cross_project_declaration_rename(
+                            &doc.path,
+                            &doc.text,
+                            &decl_range,
+                            tag.name.as_str(),
+                            new_name,
+                        ) {
+                            return Ok(edits);
+                        }
+                    }
                     let edits = rename_declaration_edits(&doc.text, &decl_range, tag.name.as_str(), new_name);
                     return Ok(if edits.is_empty() { Vec::new() } else { vec![(doc.path.clone(), edits)] });
                 }
@@ -302,6 +351,142 @@ impl RenameProvider for FreeMarker {
 
         Ok(Vec::new())
     }
+}
+
+/// Edits for renaming a macro/function declaration and every alias-qualified
+/// reference in importing workspace templates. Shadowed aliases are skipped.
+fn workspace_rename_edits(
+    ws: &Workspace,
+    decl_idx: usize,
+    decl_text: &str,
+    decl_range: &Range<usize>,
+    kind: &str,
+    new_name: &str,
+    live: Option<(&str, &str)>,
+) -> Vec<(String, Vec<TextEdit>)> {
+    let old = decl_text[decl_range.clone()].to_string();
+    let decl_edits = rename_declaration_edits(decl_text, decl_range, kind, new_name);
+    if decl_edits.is_empty() {
+        return Vec::new();
+    }
+    let decl_path = ws.files[decl_idx].path.clone();
+    let mut out = vec![(decl_path.clone(), decl_edits)];
+    for (idx, f) in ws.files.iter().enumerate() {
+        if idx == decl_idx {
+            continue;
+        }
+        let mut aliases: Vec<String> = Vec::new();
+        for r in f.refs.iter() {
+            if ws.resolve(idx, &r.literal) != Some(decl_idx) {
+                continue;
+            }
+            if let Some(alias) = &r.alias {
+                if !aliases.iter().any(|a| a == alias) {
+                    aliases.push(alias.clone());
+                }
+            }
+        }
+        if aliases.is_empty() {
+            continue;
+        }
+        let live_hit = live.filter(|(p, _)| path_key(p) == path_key(&f.path));
+        let text = live_hit.map(|(_, t)| t).unwrap_or(&f.text);
+        let mut edits: Vec<TextEdit> = Vec::new();
+        for alias in aliases {
+            edits.extend(rename_alias_member_edits_shadow_safe(text, &alias, &old, new_name));
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        edits.sort_by_key(|e| (e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character));
+        edits.dedup_by(|a, b| a.range == b.range);
+        let path = live_hit.map(|(p, _)| p.to_string()).unwrap_or_else(|| f.path.clone());
+        out.push((path, edits));
+    }
+    out
+}
+
+/// Cross-project rename for a `<#macro>` / `<#function>` declaration in the
+/// current template (option 9). Returns `None` when no workspace is available.
+pub(crate) fn cross_project_declaration_rename(
+    doc_path: &str,
+    text: &str,
+    decl_range: &Range<usize>,
+    kind: &str,
+    new_name: &str,
+) -> Option<Vec<(String, Vec<TextEdit>)>> {
+    let (_, ws) = guarded(|| workspace_for_path(doc_path)).flatten()?;
+    let idx = ws.index_of(doc_path)?;
+    if decl_range.end > text.len() {
+        return None;
+    }
+    let edits = workspace_rename_edits(&ws, idx, text, decl_range, kind, new_name, Some((doc_path, text)));
+    (!edits.is_empty()).then_some(edits)
+}
+
+/// Cross-project rename for an `alias.member` use where `alias` imports the
+/// declaring template (option 9). Returns `None` when the alias cannot be
+/// resolved to a workspace callable declaration.
+pub(crate) fn cross_project_member_rename(
+    doc_path: &str,
+    text: &str,
+    alias: &str,
+    member: &str,
+    new_name: &str,
+) -> Option<Vec<(String, Vec<TextEdit>)>> {
+    let (_, ws) = guarded(|| workspace_for_path(doc_path)).flatten()?;
+    let importer_idx = ws.index_of(doc_path)?;
+    let rel = alias_to_path(text, alias)?;
+    let decl_idx = ws.resolve(importer_idx, &rel)?;
+    let lib = &ws.files[decl_idx].text;
+    let (tags, comments) = &*cached_tags(lib);
+    for tag in tags.iter() {
+        if tag.closing || !matches!(tag.name.as_str(), "macro" | "function") || in_comment(tag.range.start, comments) {
+            continue;
+        }
+        let Some(decl_range) = tag_decl_name_range(lib, tag) else { continue };
+        if &lib[decl_range.clone()] == member {
+            let decl_text = if decl_idx == importer_idx { text } else { lib.as_str() };
+            let edits = workspace_rename_edits(
+                &ws,
+                decl_idx,
+                decl_text,
+                &decl_range,
+                tag.name.as_str(),
+                new_name,
+                Some((doc_path, text)),
+            );
+            return (!edits.is_empty()).then_some(edits);
+        }
+    }
+    None
+}
+
+fn rename_alias_member_edits_shadow_safe(text: &str, alias: &str, member: &str, new_member: &str) -> Vec<TextEdit> {
+    let bindings = all_scope_bindings(text);
+    let b = text.as_bytes();
+    let prefix_len = alias.len() + 1;
+    code_word_occurrences(text, member)
+        .into_iter()
+        .filter_map(|(member_start, member_end)| {
+            let at = member_start;
+            if at < prefix_len
+                || b[at - 1] != b'.'
+                || &b[at - prefix_len..at - 1] != alias.as_bytes()
+                || (at - prefix_len > 0 && is_ident(b[at - prefix_len - 1]))
+            {
+                return None;
+            }
+            // A parameter/loop variable named like the alias shadows the import.
+            if innermost_binding_at(&bindings, alias, at).is_some() {
+                return None;
+            }
+            Some(TextEdit {
+                range: EditorRange::new(position(text, member_start), position(text, member_end)),
+                text: new_member.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Edits replacing every `alias.member` occurrence with `alias.new_name`
@@ -707,6 +892,21 @@ pub(crate) fn document_highlight_occurrences(text: &str, start: usize, end: usiz
     let bytes = text.as_bytes();
     let mut hits: Vec<(usize, usize)> = Vec::new();
 
+    // Lambda/arrow parameters: declaration + unshadowed occurrences in scope.
+    if let Some(p) = lambda_param_decl_at(text, start)
+        .or_else(|| lambda_param_at(text, start).filter(|p| p.name == name))
+    {
+        if p.name == name {
+            let scoped: Vec<(usize, usize)> = rename_lambda_param_edits(text, &p, name)
+                .into_iter()
+                .filter_map(|e| Some((offset(text, e.range.start)?, offset(text, e.range.end)?)))
+                .collect();
+            if !scoped.is_empty() {
+                return scoped;
+            }
+        }
+    }
+
     if before.ends_with('?') {
         hits = all_code
             .iter()
@@ -820,7 +1020,8 @@ impl SemanticTokens for FreeMarker {
         if doc.language != "freemarker" || doc.text.len() > MAX_SYNTAX_BYTES {
             return Vec::new();
         }
-        lex_limited(&doc.text, 65_536)
+        let text = &doc.text;
+        let mut items: Vec<(Range<usize>, TokenKind)> = lex_limited(text, 65_536)
             .into_iter()
             .filter_map(|t| {
                 let kind = match t.kind {
@@ -833,15 +1034,79 @@ impl SemanticTokens for FreeMarker {
                     Highlight::Operator => TokenKind::Operator,
                     _ => return None,
                 };
-                Some(SemanticToken::new(
-                    EditorRange::new(
-                        position(&doc.text, t.range.start),
-                        position(&doc.text, t.range.end),
-                    ),
-                    kind,
-                ))
+                Some((t.range, kind))
             })
+            .collect();
+
+        // Semantic refinements (option 11): declaration names, parameters,
+        // loop variables, import/namespace aliases and lambda parameters.
+        let mut special: Vec<(Range<usize>, TokenKind)> = Vec::new();
+        let (tags, comments) = &*cached_tags(text);
+        for tag in tags.iter() {
+            if tag.closing || in_comment(tag.range.start, comments) {
+                continue;
+            }
+            let Some(name_range) = tag_decl_name_range(text, tag) else { continue };
+            let kind = match tag.name.as_str() {
+                "macro" | "function" => TokenKind::Macro,
+                "assign" | "global" | "local" => TokenKind::Variable,
+                _ => continue,
+            };
+            special.push((name_range, kind));
+        }
+        // Lambda parameters and their scoped references.
+        for p in lambda_params(text) {
+            for e in rename_lambda_param_edits(text, &p, &p.name) {
+                if let (Some(s), Some(t)) = (offset(text, e.range.start), offset(text, e.range.end)) {
+                    special.push((s..t, TokenKind::Parameter));
+                }
+            }
+        }
+        // Loop variables and macro/function parameters (declaration + uses).
+        let bindings = all_scope_bindings(text);
+        if text.len() <= 200_000 && bindings.len() <= 100 {
+            for b in bindings.iter() {
+                let kind = match b.binding.kind {
+                    ScopeKind::Param => TokenKind::Parameter,
+                    ScopeKind::Loop => TokenKind::Variable,
+                };
+                for (s, e) in scope_binding_occurrences(text, b, &bindings) {
+                    special.push((s..e, kind));
+                }
+            }
+        }
+        // Import/namespace aliases and their `alias.` uses.
+        for refr in scan_template_refs(text).iter() {
+            let Some((alias, alias_range)) = &refr.alias else { continue };
+            special.push((alias_range.clone(), TokenKind::Namespace));
+            if text.len() <= 200_000 {
+                for (at, end) in code_word_occurrences(text, alias) {
+                    if at == alias_range.start && end == alias_range.end {
+                        continue;
+                    }
+                    if text.as_bytes().get(end) == Some(&b'.') {
+                        special.push((at..end, TokenKind::Namespace));
+                    }
+                }
+            }
+        }
+        for (range, kind) in special {
+            if range.start < range.end && range.end <= text.len() {
+                items.retain(|(r, _)| !(r.start < range.end && range.start < r.end));
+                items.push((range, kind));
+            }
+        }
+        items.sort_by_key(|(r, _)| (r.start, r.end));
+        items.dedup_by(|a, b| a.0 == b.0);
+        items
+            .into_iter()
             .take(65_536)
+            .map(|(r, kind)| {
+                SemanticToken::new(
+                    EditorRange::new(position(text, r.start), position(text, r.end)),
+                    kind,
+                )
+            })
             .collect()
     }
 }

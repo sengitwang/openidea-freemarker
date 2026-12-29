@@ -653,7 +653,25 @@ pub(crate) fn protect_verbatim_lines(raw: &[&str]) -> (Vec<String>, Vec<Option<S
     let mut placeholders = Vec::with_capacity(raw.len());
     let mut saved: Vec<Option<String>> = vec![None; raw.len()];
     let mut close_tag: Option<String> = None;
+    // `prettier-ignore` comment: the next non-empty line is kept byte-for-byte.
+    let mut ignore_next = false;
     for (idx, line) in raw.iter().enumerate() {
+        let trimmed = line.trim();
+        let is_ignore_comment = trimmed == "<#-- prettier-ignore -->" || trimmed == "<!-- prettier-ignore -->";
+        if ignore_next && !trimmed.is_empty() && !is_ignore_comment {
+            placeholders.push(format!("FMVERBATIM{idx}"));
+            saved[idx] = Some((*line).to_string());
+            ignore_next = false;
+            continue;
+        }
+        if is_ignore_comment {
+            placeholders.push((*line).to_string());
+            saved[idx] = None;
+            if close_tag.is_none() {
+                ignore_next = true;
+            }
+            continue;
+        }
         if let Some(close) = &close_tag {
             placeholders.push(format!("FMVERBATIM{idx}"));
             saved[idx] = Some((*line).to_string());
@@ -714,7 +732,26 @@ pub(crate) fn format_edits_with(
     indent_size: usize,
     blank_lines: usize,
 ) -> Vec<TextEdit> {
-    let unit = format_unit_with(options, indent_size);
+    format_edits_full(text, range, options, width, indent_size, blank_lines, None)
+}
+
+/// Full formatter entry point: also honours `.editorconfig`/`.prettierrc`
+/// `useTabs` and the plugin settings through `use_tabs` (`None` keeps the
+/// editor's `FormatOptions`).
+pub(crate) fn format_edits_full(
+    text: &str,
+    range: Option<EditorRange>,
+    options: &FormatOptions,
+    width: usize,
+    indent_size: usize,
+    blank_lines: usize,
+    use_tabs: Option<bool>,
+) -> Vec<TextEdit> {
+    let unit = match use_tabs {
+        Some(true) => "\t".to_string(),
+        Some(false) => " ".repeat(if indent_size > 0 { indent_size.clamp(1, 8) } else { options.tab_size.clamp(1, 8) as usize }),
+        None => format_unit_with(options, indent_size),
+    };
     let original: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let (protected_raw, saved) = protect_verbatim_lines(&original);
     let raw: Vec<&str> = protected_raw.iter().map(String::as_str).collect();

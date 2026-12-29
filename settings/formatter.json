@@ -1,0 +1,60 @@
+{
+  "properties": {
+    "printWidth": {
+      "type": "integer",
+      "title": "Print width / 格式化行宽",
+      "group": "Formatter / 格式化",
+      "description": "Maximum columns per logical line before the formatter wraps it (Prettier default 80). | 格式化时逻辑行折行的最大列数（Prettier 默认 80）。",
+      "minimum": 40,
+      "maximum": 200,
+      "step": 1,
+      "default": 80,
+      "presentation": "slider",
+      "example": {
+        "text": "printWidth: 80  →  long <#assign> and HTML lines wrap at column 80",
+        "style": "freemarker"
+      }
+    },
+    "indentSize": {
+      "type": "integer",
+      "title": "Indent size / 缩进空格数",
+      "group": "Formatter / 格式化",
+      "description": "Number of spaces per indent level; 0 reuses the editor's Code Style indent settings. | 每级缩进的空格数；0 表示沿用编辑器 Code Style 的缩进设置。",
+      "minimum": 0,
+      "maximum": 8,
+      "step": 1,
+      "default": 0,
+      "presentation": "slider",
+      "example": {
+        "text": "indentSize: 4  →  four spaces inside <#if> / <#list> blocks",
+        "style": "freemarker"
+      }
+    },
+    "blankLinesAfterMacro": {
+      "type": "integer",
+      "title": "Blank lines after macro / 宏块后的空行数",
+      "group": "Formatter / 格式化",
+      "description": "Blank lines kept after </#macro> and </#function> when formatting. | 格式化时在 </#macro> 和 </#function> 之后保留的空行数。",
+      "minimum": 0,
+      "maximum": 3,
+      "step": 1,
+      "default": 0,
+      "presentation": "slider",
+      "example": {
+        "text": "blankLinesAfterMacro: 1  →  one empty line between macros",
+        "style": "freemarker"
+      }
+    },
+    "readProjectConfig": {
+      "type": "boolean",
+      "title": "Read project config / 读取项目配置",
+      "group": "Project config / 项目配置",
+      "description": "Read .prettierrc / .prettierrc.json and .editorconfig from the project root. Precedence: .editorconfig < .prettierrc < plugin settings. | 从项目根目录读取 .prettierrc / .prettierrc.json 和 .editorconfig。优先级：.editorconfig < .prettierrc < 插件设置。",
+      "default": true,
+      "example": {
+        "text": "{ \"printWidth\": 100, \"tabWidth\": 2, \"useTabs\": false }",
+        "style": "json"
+      }
+    }
+  }
+}

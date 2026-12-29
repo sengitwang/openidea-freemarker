@@ -831,6 +831,45 @@ pub(crate) fn problems(text: &str) -> Vec<Problem> {
 /// that is missing here is only "unknown" if no included template declares it
 /// (at most 8 capped reads stay inside the diagnostics budget).
 pub(crate) fn problems_in(path: &str, text: &str) -> Vec<Problem> {
+    problems_in_cfg(path, text, &Config::default())
+}
+
+/// Project-aware diagnostics plus the opt-in 0.12.0 checks selected by `cfg`.
+pub(crate) fn problems_in_cfg(path: &str, text: &str, cfg: &Config) -> Vec<Problem> {
+    let mut out = problems_base_in(path, text);
+    let text = clipped(text);
+    let (_, comments) = &*cached_tags(text);
+    let ignore = if cfg.ignore_aware { ignore_line_pairs(text, comments) } else { Vec::new() };
+    let mut extra = extended_problems(Some(path), text, cfg);
+    if !ignore.is_empty() {
+        extra.retain(|p| {
+            let line = line_index(text, p.range.start);
+            !ignore.iter().any(|(a, b)| line >= *a && line <= *b)
+        });
+    }
+    if cfg.css_vars {
+        check_css_vars(text, &mut extra);
+    }
+    out.extend(extra);
+    // Project-wide circular `<#import>`/`<#include>` diagnostics. Guarded so
+    // pure-logic calls without a host/project never panic.
+    if let Some(mut cycles) = guarded(|| cycle_problems(path, text)) {
+        if !cfg.ignore_aware || ignore.is_empty() {
+            out.extend(cycles);
+        } else {
+            cycles.retain(|p| {
+                let line = line_index(text, p.range.start);
+                !ignore.iter().any(|(a, b)| line >= *a && line <= *b)
+            });
+            out.extend(cycles);
+        }
+    }
+    out.sort_by_key(|p| (p.range.start, p.range.end));
+    out.dedup_by(|a, b| a.range == b.range && a.code == b.code);
+    out
+}
+
+fn problems_base_in(path: &str, text: &str) -> Vec<Problem> {
     let text = clipped(text);
     let mut out = (*cached_problems(text)).clone();
     let refs = scan_template_refs(text);
@@ -953,13 +992,14 @@ impl DiagnosticsProvider for FreeMarker {
         if doc.language != "freemarker" {
             return Vec::new();
         }
-        problems_in(&doc.path, &doc.text)
+        let cfg = Config::load_for(&doc.path);
+        problems_in_cfg(&doc.path, &doc.text, &cfg)
             .into_iter()
             .map(|p| {
                 Diagnostic::new(
                     EditorRange::new(position(&doc.text, p.range.start), position(&doc.text, p.range.end)),
                     p.severity,
-                    p.message,
+                    localize_diagnostic(cfg.lang, p.code, &p.message),
                 )
                 .code(p.code)
             })
@@ -1044,6 +1084,12 @@ pub(crate) fn slot_at(text: &str, start: usize) -> Slot {
     // fragile look-ahead for `}`.
     for interp in cached_interps(text).iter() {
         if start > interp.range.start && start <= interp.range.end {
+            return Slot::Plain;
+        }
+    }
+    // String interpolation bodies (`"Hello ${na|}"`, legacy `#{...}`).
+    for si in string_interpolations(text) {
+        if si.body.start <= start && start <= si.body.end {
             return Slot::Plain;
         }
     }

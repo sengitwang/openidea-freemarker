@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Template path, project-relative or absolute. Falls back to the open editor."
+    }
+  },
+  "additionalProperties": false
+}

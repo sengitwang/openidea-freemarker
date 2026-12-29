@@ -1,5 +1,5 @@
 id = "freemarker"
 name = "FreeMarker"
-extensions = ["ftl", "ftlh", "ftl.html"]
+extensions = ["ftl", "ftlh", "ftlx", "ftl.html", "ftl.htm", "ftl.xml", "ftl.txt", "ftl.js", "ftl.css", "ftl.json", "ftl.ftl"]
 block-comment = ["<#--", "-->"]
 indent = { tab-size = 4, insert-spaces = true }

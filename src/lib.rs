@@ -1,16 +1,25 @@
-//! FreeMarker template support for OpenIDEA (0.11.0, plugin API 1.26).
+//! FreeMarker template support for OpenIDEA (0.12.0, plugin API 1.26).
 //!
 //! File detection, block comments and indentation come from
 //! `languages/freemarker.toml`. The implementation is split into focused
-//! modules (`model`, `cache`, `syntax`, `plugin`, `diagnostics`, `providers`,
-//! `features`, `formatter`, `crossfile`, `navigation`, `actions`). It exports
-//! a hand-written lexer as `syntax-provider`, completion / inline suggestions /
-//! code actions / line markers / definitions via `providers`, hover and
-//! rendered documentation, diagnostics, language features (formatting, code
-//! lenses, document links, highlights, injections, CSS color swatches,
-//! document symbols, gutter actions), rename, file actions, hover actions
-//! (plus `open-template` / `go-to-declaration` commands), inlay hints and
-//! semantic tokens.
+//! modules (`model`, `cache`, `syntax`, `plugin`, `config`, `expr`,
+//! `diagnostics`, `providers`, `features`, `formatter`, `crossfile`,
+//! `navigation`, `actions`, `project`, `docs`, `extras`, `refactor`,
+//! `decorations`). It exports a hand-written lexer as `syntax-provider`,
+//! completion / inline suggestions / code actions / line markers / definitions
+//! via `providers`, hover and rendered documentation, diagnostics (expression,
+//! call-site, directive, built-in, type, version, XSS, spelling, documentation
+//! and circular-import checks), language features (formatting, code lenses,
+//! document links, highlights, injections, CSS color swatches, document
+//! symbols, gutter actions), rename, file actions, hover actions, inlay hints,
+//! semantic tokens, syntax decorations (rainbow pairing), search, project view
+//! (FreeMarker Explorer), read-only MCP tools, commit checks and the reference
+//! manual tab view, plus 15 commands (`open-template`, `go-to-declaration`,
+//! `open-docs`, `format`, `check`, `wrap-selection`, `extract-assign`,
+//! `extract-macro`, `inline`, `convert-include-import`, `rename-template`,
+//! `create-template`, `extract-macro-file`, `generate-doc-comment`, ...).
+//! Settings pages, bilingual strings, snippets and the document indexer are
+//! declared in `plugin.toml` and the `settings/`, `mcp/`, `languages/` files.
 //! No language server is needed. Offsets are UTF-8 byte offsets, as required
 //! by the plugin API.
 
@@ -103,6 +112,15 @@ const SNIPPETS: &[(&str, &str)] = &[
     ("nested", "<#nested>"),
     ("global", "<#global ${1:name} = ${2:value}>"),
     ("local", "<#local ${1:name} = ${2:value}>"),
+    // 0.12.0 expanded snippets with tab stops (option 40).
+    ("ftl", "<#ftl output_format=\"${1:HTML}\" auto_esc=${2:true}>$0"),
+    ("doc-macro", "<#--\n  ${1:Describe the macro.}\n${2:  @param name parameter description}\n-->\n<#macro ${3:name} ${4:param}>\n    $0\n</#macro>"),
+    ("list-sep", "<#list ${1:items} as ${2:item}>\n    ${3:${2}}<#sep>${4:, }</#sep>\n</#list>$0"),
+    ("switch", "<#switch ${1:value}>\n    <#case ${2:first}>\n        $0\n        <#break>\n    <#default>\n        \n</#switch>"),
+    ("noautoesc", "<#noautoesc>\n    $0\n</#noautoesc>"),
+    ("noparse", "<#noparse>\n    $0\n</#noparse>"),
+    ("visit", "<#macro ${1:node}>\n    ${2:${1}.?node_name}<#recurse ${1}.children![] />\n</#macro>"),
+    ("fallback", "<#visit ${1:node}><#fallback>\n    $0\n</#visit>"),
 ];
 
 #[derive(Default)]
@@ -112,6 +130,12 @@ pub struct FreeMarker;
 mod cache;
 #[allow(unused_imports)]
 use cache::*;
+mod config;
+#[allow(unused_imports)]
+use config::*;
+mod expr;
+#[allow(unused_imports)]
+use expr::*;
 mod model;
 mod syntax;
 mod plugin;
@@ -122,6 +146,11 @@ mod formatter;
 mod crossfile;
 mod navigation;
 mod actions;
+mod project;
+mod docs;
+mod extras;
+mod refactor;
+mod decorations;
 
 #[allow(unused_imports)]
 use model::*;
@@ -143,8 +172,41 @@ use crossfile::*;
 use navigation::*;
 #[allow(unused_imports)]
 use actions::*;
+#[allow(unused_imports)]
+use project::*;
+#[allow(unused_imports)]
+use docs::*;
+#[allow(unused_imports)]
+use extras::*;
+#[allow(unused_imports)]
+use refactor::*;
+#[allow(unused_imports)]
+use decorations::*;
 
-openidea_plugin::register_plugin!(FreeMarker, providers, completion_list, inline_completions, syntax, hover, rendered_doc, diagnostics, language_features, injections, inlay_hints, semantic_tokens, rename, file_actions, hover_actions);
+openidea_plugin::register_plugin!(
+    FreeMarker,
+    providers,
+    views,
+    indexing,
+    completion_list,
+    inline_completions,
+    syntax,
+    hover,
+    rendered_doc,
+    diagnostics,
+    language_features,
+    injections,
+    inlay_hints,
+    semantic_tokens,
+    rename,
+    file_actions,
+    hover_actions,
+    search,
+    project_view,
+    mcp,
+    commit_checks,
+    syntax_decorations
+);
 
 #[cfg(test)]
 mod tests {
@@ -1302,9 +1364,13 @@ mod tests {
         let mut p = FreeMarker;
         Plugin::activate(&mut p, &Context::default()).unwrap();
         let subs = mock.path_subscriptions();
+        let expected: Vec<String> = TEMPLATE_EXTENSIONS
+            .iter()
+            .map(|ext| format!("**/*.{ext}"))
+            .collect();
         assert_eq!(
             subs.get("document-changed").cloned().unwrap_or_default(),
-            vec!["**/*.ftl".to_string(), "**/*.ftlh".to_string(), "**/*.ftl.html".to_string()],
+            expected,
             "{subs:?}"
         );
         assert!(subs.contains_key("files-changed"), "{subs:?}");
@@ -2218,3 +2284,6 @@ mod tests {
         assert!(p.run_command("nope", &mock.invocation(), None).is_err());
     }
 }
+
+#[cfg(test)]
+mod tests12;

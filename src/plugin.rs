@@ -26,6 +26,7 @@ impl Plugin for FreeMarker {
     }
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+        invalidate_workspace_cache();
         for event in events {
             match event {
                 // Payload-less event kinds arrive as `Other` with their name.

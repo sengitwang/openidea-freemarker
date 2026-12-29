@@ -1,12 +1,12 @@
 # FreeMarker for OpenIDEA
 
-Editor support for the [FreeMarker](https://freemarker.apache.org/) template language (`.ftl`, `.ftlh`, `.ftl.html`) in [OpenIDEA](https://github.com/l0ng-ai/openidea), following the OpenIDEA plugin conventions (`plugin.toml` manifest + Rust/WASM component).
+Editor support for the [FreeMarker](https://freemarker.apache.org/) template language (`.ftl`, `.ftlh`, `.ftlx`, `.ftl.html`, `.ftl.htm`, `.ftl.xml`, `.ftl.txt`, `.ftl.js`, `.ftl.css`, `.ftl.json` and `.ftl.ftl`) in [OpenIDEA](https://github.com/l0ng-ai/openidea), following the OpenIDEA plugin conventions (`plugin.toml` manifest + Rust/WASM component). UI strings and the reference manual are bilingual (Chinese/English).
 
 Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`sengitwang`](https://github.com/sengitwang) · Plugin id: `sengitwang.freemarker`
 
 ## Features
 
-- **File type**: detects `.ftl`, `.ftlh` and `.ftl.html` files (language id `freemarker`).
+- **File type**: detects `.ftl`, `.ftlh`, `.ftlx` and `.ftl.*` templates such as `.ftl.html`, `.ftl.htm`, `.ftl.xml`, `.ftl.txt`, `.ftl.js`, `.ftl.css`, `.ftl.json` (language id `freemarker`).
 - **Syntax highlighting**: directives (`<#if>`, `<#list>`, `</#if>`, ...), interpolations (`${...}` / `#{...}`), `<#-- comments -->`, strings, numbers, `?built-ins`, variables, operators and punctuation.
 - **Structure view**: macro, function, assign, include and import directives appear in the outline with signature/value details and parent nesting (via the `document-symbols` provider).
 - **Folding**: directive blocks and multi-line comments fold.
@@ -23,6 +23,20 @@ Repository: <https://github.com/sengitwang/openidea-freemarker> · Publisher: [`
   - inline blocks stay on one line without changing depth (`<#if ...>...</#if>`, `<#assign ...>...</#assign>`, `<tag>...</tag>`, `<@macro>...</@macro>`, `<@macro .../>`); inline tags `span, b, i, em, strong, small, label, a` keep opening/closing on one line;
   - honors the editor's formatter indent options (the language definition sets 4-space indentation by default); output uses `\n` line endings like Prettier.
   - Whole file (Reformat Code) or the selected lines (selection uses the nesting state of the lines above it).
+
+### 0.12.0 additions
+
+- **Diagnostics (opt-in checks)** — expression syntax errors (unbalanced brackets, bad operators, unterminated strings), call-site signature checks (unknown named arguments, missing required arguments, pipeline/function-call errors), per-directive argument validation, built-in argument counts and formats, lightweight type warnings, FreeMarker target-version/deprecation warnings, circular `<#import>` dependency detection, XSS checks for unescaped interpolations and `?no_esc` in HTML output, documentation-comment checks (`@param` names/missing), and project-scoped spell checking. New checks are off by default and enable through Settings › Plugins › FreeMarker › Diagnostics & Compatibility.
+- **Quick fixes & code actions** — auto-import for undefined macros/functions (`<#import>` inserted or updated), create-missing-template from a missing `<#include>`/`<#import>` path, extract selection to `<#macro>` in a new macro file, generate documentation comments above macros/functions, and selection refactors (wrap in directive, extract to `<#assign>`, inline variable).
+- **Navigation & call sites** — Go to Declaration, hover and rename for expression function calls, macro/function call-site actions (extract/inline snippets), named-argument completion with defaults and macro-call snippets. Cross-project rename now follows import aliases and updates call sites in all importing templates; template rename/move rewrites `<#include>`/`<#import>` path references across the workspace.
+- **Language & expression support** — string interpolation, raw strings, lambda parameter scopes, special variables (`?`, `.data_model`, `.vars`, `.globals`, ...), `<#ftl>` output-format auto-escaping context, `<#assign>` in multi-line and bare forms, and a proper expression lexer/parser powering hover, diagnostics and type inference.
+- **CSS & decorations** — CSS custom properties (`--name`, `var(--name)` definitions/uses, hover, completion, resolved color swatches and undefined-variable checks), `color()` wide-gamut syntax, CSS comments ignored in property scanning, and rainbow block/bracket pairing via the `syntax-decorations` provider.
+- **Project features** — workspace template model with dependency graph, reverse dependencies, cycle detection, unused-template reports, the **FreeMarker Templates** explorer view / project view pane listing files, macros/functions, dependencies, cycles and unused templates, a project-wide **FreeMarker** search category, and a document indexer that links namespaced macro/function calls to their definitions across imported templates.
+- **Commit checks** — pre-commit template validation (errors/metadata checks) with advisory mode.
+- **Bilingual UI & docs** — switchable Chinese/English diagnostics, code action titles, hover text, settings pages, command errors and the offline reference manual (`open-docs` command / reference tab view), switchable through the Appearance & Language settings page (`language`: auto / zh / en).
+- **Formatter & style config** — `.prettierrc` / `.prettierrc.json` and `.editorconfig` support (print width, indent, tabs, trailing blank lines), `prettier-ignore` / `ftl-ignore` comments, `fmt: off/on` regions, and grouped settings pages (Formatter, Diagnostics & Compatibility, Appearance & Language) with 17 settings.
+- **MCP tools** — five read-only MCP tools: `list_project_macros`, `get_template_symbols`, `validate_template`, `resolve_import` and `explain_diagnostic`.
+- **Menus, keymaps, snippets & commands** — 15 commands (`open-docs`, `check`, `format`, `wrap-selection`, `extract-assign`, `extract-macro`, `inline`, `convert-include-import`, `rename-template`, `create-template`, `extract-macro-file`, `generate-doc-comment`, ...), menus/keymaps for the editor, explorer and settings pages, 26 bilingual snippets, and per-directive argument checks.
 
 ### 0.11.0 additions
 
@@ -127,13 +141,39 @@ Keep the signing key outside this repository.
 
 ## Permissions
 
-`project.read` (required) — reads `<#import>`/`<#include>` templates in the open project for cross-file navigation, diagnostics and namespace-member completion. `editor.read` (required) — lists open editors to refresh closing-tag labels. `events` (required) — receives file open/save/changed and settings-changed events for those labels. No process, write or network capabilities.
+- `project.read` (required) — reads `<#import>`/`<#include>` templates and project files for cross-file navigation, diagnostics, workspace model, explorer, search and MCP tools.
+- `editor.read` (required) — lists open editors to refresh closing-tag labels and read the active document.
+- `events` (required) — receives file open/save/changed and settings-changed events for live labels and cache invalidation.
+- `project.write` (optional) — writes new files for auto-import, create-template, extract-macro-to-file, template rename and selection refactors.
+- `editor.write` (optional) — applies workspace edits for the refactor/format/quick-fix commands.
+- `vcs.read` (optional) — reads the staged change set and commit message for pre-commit template checks.
+
+No process or network capabilities. Optional capabilities are declared so write/VCS actions can request them when used.
+
+## Settings
+
+Settings › Plugins › FreeMarker has three pages backed by schema files under `settings/` (17 bilingual settings):
+
+- **Formatting** (`formatter.json`): `printWidth`, `indentSize`, `blankLinesAfterMacro`, `readProjectConfig` (honour `.prettierrc` / `.editorconfig` when formatting).
+- **Diagnostics & Compatibility** (`diagnostics.json`): check toggles (`versionChecks`, `expressionChecks`, `directiveArgChecks`, `functionArgChecks`, `typeWarnings`, `xssChecks`, `spellCheck`), `targetVersion`, `commitWarnOnly` and `ignoreAware`.
+- **Appearance & Language** (`appearance.json`): interface/documentation language (`language`: auto/zh/en), `rainbowBrackets` and `cssVariables`.
+
+Project formatting options are read from `.editorconfig` and `.prettierrc` / `.prettierrc.json` in the workspace root when `readProjectConfig` is enabled. Precedence (lowest to highest): formatter defaults < `.editorconfig` < `.prettierrc` < plugin settings. New diagnostic checks are off by default.
+
+## Commands, views and MCP tools
+
+- 15 commands are declared in `plugin.toml`: `open-template`, `go-to-declaration`, `format`, `check`, `wrap-selection`, `extract-assign`, `extract-macro`, `inline`, `convert-include-import`, `rename-template`, `create-template`, `extract-macro-file`, `generate-doc-comment`, `open-docs` and `insert-example`.
+- Views: the offline bilingual **FreeMarker Reference** tool window (with an "Insert example" button) and the **FreeMarker Templates** explorer view / project view pane (files, macros/functions, dependencies, cycles, unused templates).
+- Search category **FreeMarker** searches project macros/functions and template references; the document indexer links namespaced macro/function calls to their definitions across imported templates.
+- Five read-only MCP tools (`mcp/*.json`) expose `list_project_macros`, `get_template_symbols`, `validate_template`, `resolve_import` and `explain_diagnostic`.
+- Pre-commit checks validate changed templates on commit (advisory or blocking), with checks exposed on the commit message toolbar.
+- Metadata files are validated by the `metadata_consistency_with_plugin_toml` unit test and `snippets.json` / `settings/*.json` / `mcp/*.json` / `languages/freemarker.toml` are shipped with the plugin.
 
 ## Technical details
 
-The Rust source is split into focused modules under `src/`: `model` (constants and data types), `cache` (content-addressed 8-slot LRU parse cache), `syntax` (lexer, structure, folding), `plugin` (activation and font inline labels), `diagnostics`, `providers` (completion, inline suggestions, code actions, hover, rendered docs), `features` (inlay hints, injections, formatting/lenses/document links), `formatter`, `crossfile` (path resolution, rename helpers) and `navigation` (rename, file actions, hints, semantic tokens).
+The Rust source is split into focused modules under `src/`: `model` (constants and data types), `cache` (content-addressed 8-slot LRU parse cache), `syntax` (lexer, structure, folding), `plugin` (activation and font inline labels), `config` (settings, project config, localization), `expr` (expression lexer/parser, types, built-ins, callables), `diagnostics`, `providers` (completion, inline suggestions, code actions, hover, rendered docs), `features` (inlay hints, injections, formatting/lenses/document links), `formatter`, `crossfile` (path resolution, rename helpers), `navigation` (rename, file actions, hints, semantic tokens), `actions` (15 commands), `project` (workspace model, explorer view, search, indexer, MCP, commit checks), `docs` (bilingual reference manual and reference tab), `extras` (CSS custom properties, special variables, lambda scopes, named-argument completion, type hover, built-in filtering), `refactor` (selection refactors, template rewrite helpers) and `decorations` (rainbow pairing marks and node depth).
 
-Highlighting, structure and folding come from a hand-written lexer exported as the `syntax-provider`. Completion, inline suggestions, code actions, line markers and Go to Declaration are exported via `providers`, `completion-list` and `inline-suggestions`; hover and rendered docs via `hover-provider` and `rendered-doc`; document highlights, formatting and code lenses via `language-features`. File detection, block comments and indentation are declared in `languages/freemarker.toml`. All offsets are UTF-8 byte offsets as required by the plugin API; the SDK is referenced by relative path (`../../sdk/openidea-plugin-0.1.63`). Documents over 2 MiB are processed from the start up to that cap so large templates keep highlighting and structure.
+Highlighting, structure and folding come from a hand-written lexer exported as the `syntax-provider`. Completion, inline suggestions, code actions, line markers and Go to Declaration are exported via `providers`, `completion-list` and `inline-suggestions`; hover and rendered docs via `hover-provider` and `rendered-doc`; document highlights, formatting, code lenses, gutter/hover actions and syntax decorations via `language-features`, `views` and `syntax-decorations`. File detection, block comments and indentation are declared in `languages/freemarker.toml`. All offsets are UTF-8 byte offsets as required by the plugin API; the SDK is referenced by relative path (`../../sdk/openidea-plugin-0.1.63`). Documents over 2 MiB are processed from the start up to that cap so large templates keep highlighting and structure.
 
 ## License
 

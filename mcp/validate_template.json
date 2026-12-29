@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Template path in the project."
+    },
+    "text": {
+      "type": "string",
+      "description": "Inline template text to validate instead of reading a file."
+    }
+  },
+  "additionalProperties": false
+}

@@ -13,9 +13,13 @@ pub(crate) fn is_ident(b: u8) -> bool {
 
 /// Template file extensions handled by this plugin (single source for event
 /// filtering and cross-file globs).
-pub(crate) const TEMPLATE_EXTENSIONS: &[&str] = &["ftl", "ftlh", "ftl.html"];
+pub(crate) const TEMPLATE_EXTENSIONS: &[&str] = &[
+    "ftl", "ftlh", "ftlx", "ftl.html", "ftl.htm", "ftl.xml", "ftl.txt", "ftl.js", "ftl.css",
+    "ftl.json", "ftl.ftl",
+];
 
 /// Whether `path` is a FreeMarker template according to `TEMPLATE_EXTENSIONS`.
+/// Also accepts any `.ftl.<ext>` common-template suffix (0.12.0, option 33).
 pub(crate) fn is_freemarker_path(path: &str) -> bool {
     let b = path.as_bytes();
     TEMPLATE_EXTENSIONS.iter().any(|ext| {

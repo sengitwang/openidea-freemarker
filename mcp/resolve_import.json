@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "from": {
+      "type": "string",
+      "description": "Referrer template path; defaults to the open editor."
+    },
+    "import": {
+      "type": "string",
+      "description": "Template path literal used in <#import>/<#include>."
+    },
+    "path": {
+      "type": "string",
+      "description": "Alias for import."
+    }
+  },
+  "additionalProperties": false
+}
